@@ -1,0 +1,2058 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#05060a">
+<title>Christmas Window — WebGL2 Shader</title>
+<style>
+  html,body{margin:0;height:100%;background:#04050a;overflow:hidden;-webkit-tap-highlight-color:transparent}
+  canvas#gl{display:block;width:100vw;height:100vh;touch-action:none;cursor:default}
+  #hud{position:fixed;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translate(-50%,10px);
+    display:flex;gap:6px;padding:6px;border-radius:999px;background:rgba(14,12,12,.40);
+    -webkit-backdrop-filter:blur(12px) saturate(1.2);backdrop-filter:blur(12px) saturate(1.2);
+    box-shadow:0 8px 30px rgba(0,0,0,.35), inset 0 0 0 1px rgba(255,255,255,.06);
+    opacity:0;pointer-events:none;transition:opacity .35s ease, transform .35s ease;z-index:10}
+  #hud.show{opacity:1;pointer-events:auto;transform:translate(-50%,0)}
+  #hud button{width:40px;height:40px;border:0;border-radius:50%;background:rgba(255,255,255,.06);color:#f3ecdf;
+    display:grid;place-items:center;cursor:pointer;transition:background .2s, transform .12s;padding:0}
+  #hud button:hover{background:rgba(255,255,255,.13)}
+  #hud button:active{transform:scale(.93)}
+  #hud svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+  #hud .lbl{display:none}
+  #err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:24px;color:#cfc6b8;
+    font:500 15px/1.5 system-ui,-apple-system,"Malgun Gothic",sans-serif;text-align:center;white-space:pre-wrap;background:#04050a;z-index:20}
+  body.clean #hud{display:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud" aria-label="controls">
+  <button id="bPlay" title="일시정지 (Space)" aria-label="일시정지">
+    <svg id="icoPause" viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg>
+    <svg id="icoPlay" viewBox="0 0 24 24" style="display:none"><path d="M8 5.5l10 6.5-10 6.5z"/></svg>
+  </button>
+  <button id="bQual" title="화질 (Q)" aria-label="화질">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2"/><path d="M12 12l4.2-3.2"/><circle cx="12" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>
+  </button>
+  <button id="bFull" title="전체화면 (F)" aria-label="전체화면">
+    <svg viewBox="0 0 24 24"><path d="M4.5 9.5V4.5h5M14.5 4.5h5v5M19.5 14.5v5h-5M9.5 19.5h-5v-5"/></svg>
+  </button>
+</div>
+<div id="err"></div>
+
+<script>
+/* =========================================================================
+   Christmas Window — a single-file WebGL2 realtime shader
+   - Scene pass: SDF raymarch (wooden window, sill, mug, candle, fir tree,
+     ornaments, curtain) + analytic sky/mountains/snowfield/snow-ledge
+   - Glass pass (in-scene): fresnel reflection, procedural frost, refraction,
+     layered parallax snowfall
+   - Post: HDR multi-scale bloom (13-tap down / tent up), additive bokeh discs
+     for tree bulbs & candle + mirrored bokeh in the glass, steam, chromatic
+     aberration, ACES filmic tonemap, vignette, film grain, dither
+   - 5.0 s seamless loop; deterministic time hook: window.__setShaderTime(t)
+   ========================================================================= */
+(function(){
+'use strict';
+
+const TAU = Math.PI * 2;
+const canvas = document.getElementById('gl');
+const errBox = document.getElementById('err');
+window.__shaderErrors = [];
+
+function fail(msg){
+  errBox.style.display = 'flex';
+  errBox.textContent = msg;
+}
+
+const gl = canvas.getContext('webgl2', {
+  antialias: false, alpha: false, depth: false, stencil: false,
+  premultipliedAlpha: false, preserveDrawingBuffer: true,
+  powerPreference: 'high-performance'
+});
+if (!gl){ fail('이 브라우저에서는 WebGL2를 사용할 수 없습니다.'); return; }
+
+/* ------------------------------------------------------------------ GLSL */
+
+const COMMON = `
+const float PI = 3.14159265;
+const float TAU = 6.2831853;
+
+float hash11(float p){ p = fract(p*0.1031); p *= p + 33.33; p *= p + p; return fract(p); }
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y)*p3.z); }
+vec2 hash22(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*vec3(0.1031,0.1030,0.0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz)*p3.zy); }
+float hash13(vec3 p3){ p3 = fract(p3*0.1031); p3 += dot(p3, p3.zyx + 31.32); return fract((p3.x + p3.y)*p3.z); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f*f*(3.0 - 2.0*f);
+  return mix(mix(hash12(i), hash12(i + vec2(1.0,0.0)), u.x), mix(hash12(i + vec2(0.0,1.0)), hash12(i + vec2(1.0,1.0)), u.x), u.y); }
+float vnoise3(vec3 p){ vec3 i = floor(p), f = fract(p); vec3 u = f*f*(3.0 - 2.0*f);
+  float a = mix(mix(hash13(i), hash13(i + vec3(1.0,0.0,0.0)), u.x), mix(hash13(i + vec3(0.0,1.0,0.0)), hash13(i + vec3(1.0,1.0,0.0)), u.x), u.y);
+  float b = mix(mix(hash13(i + vec3(0.0,0.0,1.0)), hash13(i + vec3(1.0,0.0,1.0)), u.x), mix(hash13(i + vec3(0.0,1.0,1.0)), hash13(i + vec3(1.0,1.0,1.0)), u.x), u.y);
+  return mix(a, b, u.z); }
+float fbm2(vec2 p){ float f = 0.0, a = 0.5; for (int i = 0; i < 4; i++){ f += a*vnoise(p); p = p*2.03 + vec2(17.1, 3.7); a *= 0.5; } return f; }
+float fbm3(vec3 p){ float f = 0.0, a = 0.5; for (int i = 0; i < 3; i++){ f += a*vnoise3(p); p = p*2.03 + vec3(17.1, 3.7, 9.2); a *= 0.5; } return f; }
+float fbmLight(vec2 p){ float f = 0.0, a = 0.5; for (int i = 0; i < 3; i++){ f += a*vnoise(p); p = p*2.07 + vec2(9.1, 5.3); a *= 0.5; } return f; }
+
+// ---- shared world constants
+const float WALL_Z   = -3.20;
+const float GLASS_Z  = -3.30;
+const float WIN_CX   = -0.30;
+const float WIN_CY   =  0.00;
+const float WIN_HX   =  0.80;
+const float WIN_HY   =  0.95;
+const float SILL_Y   = -0.95;
+const float SILL_FRONT_Z = -2.86;
+const float PXM      = 0.024;   // vertical muntin half width
+const float PYM      = 0.022;   // horizontal muntin half height
+const float MUNTIN_Y = -0.02;
+const float LINING   = 0.035;   // wooden jamb lining inside the opening
+const vec3  MOON_DIR = normalize(vec3(-0.135, 0.165, -1.0));
+const vec3  TREE_BASE = vec3(0.78, -1.78, -1.55);
+const float TREE_H   = 2.66;
+// ---- mug: real hand-held size (outer radius ~0.091, height ~0.189 incl. rounding)
+const float MUG_R    = 0.084;      // outer wall radius (pre-rounding)
+const float MUG_H    = 0.182;      // body height (pre-rounding)  (was 0.104)
+const float MUG_IN_R = 0.073;      // inner cavity radius
+const float MUG_RIM_Y = 0.150;     // coffee surface above the sill
+const float MUG_HCX  = 0.101;      // handle ring centre (x)
+const float MUG_HCY  = 0.098;      // handle ring centre (y)
+const float MUG_HR   = 0.056;      // handle ring radius
+const float MUG_HT   = 0.015;      // handle tube radius
+const vec3  MUG_P    = vec3(-0.725, SILL_Y, -3.02);
+const vec3  CANDLE_P = vec3(-0.415, SILL_Y, -3.06);
+const int   NB = 46;           // number of tree lights
+
+float treeBaseR(float t){ return 0.60*pow(max(1.0 - t, 0.0), 0.86) + 0.020; }
+// radial sub-branch arms of one tier (0 = valley between boughs, ~1 = bough crest)
+float treeArms(float ang, float ti, float u){
+  float ra = hash11(ti*3.71 + 1.3);
+  float rb = hash11(ti*5.17 + 4.9);
+  float rc = hash11(ti*7.91 + 2.2);
+  float arms = 5.0 + floor(ra*4.0);
+  float pA = ang*arms + ra*TAU + u*1.15;
+  float armA = 0.5 + 0.5*sin(pA);
+  armA = armA*armA*armA;
+  // every bough gets its own length: some stick far out, some stay short
+  float bIdx = floor(pA/TAU + 0.5);
+  float bLen = 0.42 + 0.62*hash11(bIdx*7.7 + ti*2.3);
+  float armB = 0.5 + 0.5*sin(ang*(arms*2.0 + 1.0) + rb*TAU - u*2.6 + 1.3);
+  float armC = 0.5 + 0.5*sin(ang*3.0 + rc*TAU*2.0 + u*0.7 + ra*4.0);
+  return armA*bLen*1.30*(0.55 + 0.65*rc) + 0.22*armB + 0.20*armC;
+}
+float treeSurfR(float t, float ang, out float u, out float ti){
+  float env = treeBaseR(t);
+  // tier bands with irregular spacing that drifts with angle (no stacked-ring look)
+  float k = t*12.0 + 0.21 + 0.95*(vnoise(vec2(ang*1.6 + 4.0, t*3.0 + 1.0)) - 0.5)
+                      + 0.45*(vnoise(vec2(ang*5.3 + 9.0, t*2.0 + 3.0)) - 0.5);
+  ti = floor(k); u = fract(k);
+  float ra = hash11(ti*3.71 + 1.3);
+  float rb = hash11(ti*5.17 + 4.9);
+  // deep skirt overhang: boughs flare out at the lip (u~0) and tuck steeply up under the next tier
+  float cone = mix(1.0, 0.44, pow(u, 0.74))*(0.88 + 0.20*ra);
+  float av = treeArms(ang, ti, u);
+  // broad length variation around the tier so the skirt edge is patchy, not a clean arc
+  float bough = 0.84 + 0.30*vnoise(vec2(ang*2.3 + ti*7.1, ti*1.7 + 0.5));
+  float lobes = (0.66 + 0.34*av)*bough;
+  float R = env*cone*lobes;
+  // needle tufts: strongest on the exposed lip, clumped clumps + fine needles
+  float lip = 1.0 - smoothstep(0.0, 0.68, u);
+  float tuft = vnoise(vec2(ang*30.0 + ra*31.0, t*82.0 + rb*13.0));
+  float tuft2 = vnoise(vec2(ang*64.0 + rb*17.0 + tuft*2.4, t*165.0 + u*2.5));
+  R += (0.105*(tuft - 0.36) + 0.085*(tuft2 - 0.44))*(0.40 + 0.60*lip);
+  return R + 0.004;
+}
+float treeTierR(float t){
+  float u, ti;
+  return treeSurfR(clamp(t, 0.0, 1.0), 0.35, u, ti)*0.94;
+}
+void bulbEmit(int i, float t, out vec3 pos, out vec3 col, out float rad){
+  float fi = float(i);
+  float h1 = hash11(fi*7.13 + 1.7);
+  float h2 = hash11(fi*3.71 + 9.2);
+  float h3 = hash11(fi*5.37 + 4.4);
+  float ht = 0.04 + 0.915*(fi + 0.5)/float(NB);
+  // placed on the side of the tree that faces the room / camera
+  float ang = -1.45 + 2.90*hash11(fi*2.37 + 3.1) + (h1 - 0.5)*0.25;
+  float uu, tii;
+  float rr = treeSurfR(ht, ang, uu, tii)*1.0 + 0.028 + 0.018*h2;
+  pos = TREE_BASE + vec3(sin(ang)*rr, ht*TREE_H - 0.005 - 0.02*(1.0 - h2), cos(ang)*rr);
+  vec3 c3000 = vec3(1.00, 0.76, 0.46);   // warm white tungsten
+  vec3 c2600 = vec3(1.00, 0.62, 0.29);   // amber gold
+  vec3 c2200 = vec3(1.00, 0.46, 0.14);   // deep amber candle-like
+  vec3 c; float inten;
+  if (h3 < 0.065){ c = vec3(1.00, 0.10, 0.04); inten = 0.85; }   // rare ruby
+  else {
+    float k = (h3 - 0.065)/0.935;
+    if (k < 0.34) c = mix(c3000, c2600, k/0.34);
+    else if (k < 0.74) c = mix(c2600, c2200, (k - 0.34)/0.40);
+    else c = mix(c2200, vec3(1.00, 0.42, 0.11), (k - 0.74)/0.26);
+    inten = mix(1.02, 0.88, k);
+  }
+  float frq = 2.0 + floor(hash11(fi*2.11 + 5.0)*5.0);
+  float tw = 0.80 + 0.20*sin(TAU*(t/5.0)*frq + hash11(fi*9.7 + 1.0)*TAU);
+  rad = mix(0.009, 0.015, h1);
+  col = c * (inten * tw * 4.2);
+}
+void ornamentInfo(int i, out vec3 pos, out float rad, out int kind){
+  float fi = float(i);
+  float h1 = hash11(fi*4.31 + 21.0);
+  float h2 = hash11(fi*8.97 + 3.0);
+  float ht = 0.10 + 0.78*h1;
+  float ang = -1.15 + 2.30*hash11(fi*1.91 + 6.4);
+  float uu, tii;
+  rad = mix(0.030, 0.048, hash11(fi*6.13 + 8.0));
+  float rr = treeSurfR(ht, ang, uu, tii)*0.99 + rad*0.30 + 0.015;
+  pos = TREE_BASE + vec3(sin(ang)*rr, ht*TREE_H - 0.05, cos(ang)*rr);
+  kind = int(mod(fi, 4.0));
+}
+`;
+
+const VERT = `#version 300 es
+void main(){
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p*2.0 - 1.0, 0.0, 1.0);
+}`;
+
+const SCENE = `
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCamPos;
+uniform vec3  uCamRight;
+uniform vec3  uCamUp;
+uniform vec3  uCamFwd;
+uniform vec2  uTan;
+uniform float uOutScale;
+uniform float uFrostK;
+uniform float uSnowK;
+uniform float uDebug;
+vec3 gDbg = vec3(0.0);
+
+layout(location = 0) out vec4 oCol;
+layout(location = 1) out vec4 oInfo;
+
+float phase(){ return TAU*uTime/5.0; }
+
+// ---------------- SDF helpers ----------------
+float sdBox2(vec2 p, vec2 c, vec2 h){ vec2 q = abs(p - c) - h; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0); }
+float sdBoxR(vec3 p, vec3 c, vec3 hs, float r){ vec3 q = abs(p - c) - (hs - r); return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r; }
+
+// ---------------- room structure ----------------
+float sdWall(vec3 p){
+  float wall = sdBoxR(p, vec3(0.0, 0.0, -3.28), vec3(8.0, 6.0, 0.08), 0.0);
+  float hole = sdBoxR(p, vec3(WIN_CX, WIN_CY, -3.28), vec3(WIN_HX, WIN_HY, 0.40), 0.015);
+  return max(wall, -hole);
+}
+float sdWood(vec3 p){
+  vec2 lq = p.xy - vec2(WIN_CX, WIN_CY);
+  vec2 hOut = vec2(WIN_HX, WIN_HY) + vec2(0.004);
+  vec2 hIn  = vec2(WIN_HX - LINING, WIN_HY - LINING);
+  float ringJ = max(sdBox2(lq, vec2(0.0), hOut), -sdBox2(lq, vec2(0.0), hIn));
+  float jamb = max(ringJ, abs(p.z + 3.28) - 0.08);
+  vec2 hCo = vec2(WIN_HX + 0.12, WIN_HY + 0.12);
+  vec2 hCi = vec2(WIN_HX + 0.003, WIN_HY + 0.003);
+  float ringC = max(sdBox2(lq, vec2(0.0), hCo), -sdBox2(lq, vec2(0.0), hCi));
+  float casing = max(ringC, abs(p.z + 3.163) - 0.034) - 0.011;
+  float sill = sdBoxR(p, vec3(WIN_CX, SILL_Y - 0.028, 0.5*(WALL_Z + SILL_FRONT_Z)), vec3(1.06, 0.028, 0.5*(SILL_FRONT_Z - WALL_Z) + 0.03), 0.014);
+  float apron = sdBoxR(p, vec3(WIN_CX, SILL_Y - 0.028 - 0.062, -3.178), vec3(1.00, 0.062, 0.022), 0.008);
+  float mv = sdBoxR(p, vec3(WIN_CX, -0.01, GLASS_Z), vec3(PXM, WIN_HY - LINING, 0.020), 0.004);
+  float mh = sdBoxR(p, vec3(WIN_CX, MUNTIN_Y, GLASS_Z), vec3(WIN_HX - LINING, PYM, 0.018), 0.004);
+  // wooden plate rail above the casing + chair rail under the sill
+  float railHi  = sdBoxR(p, vec3(0.0, 1.345, -3.196), vec3(4.0, 0.030, 0.040), 0.010);
+  float railHiS = sdBoxR(p, vec3(0.0, 1.380, -3.166), vec3(4.0, 0.011, 0.076), 0.007);
+  float railLo  = sdBoxR(p, vec3(0.0, -1.555, -3.196), vec3(4.0, 0.032, 0.044), 0.010);
+  float railLoS = sdBoxR(p, vec3(0.0, -1.516, -3.166), vec3(4.0, 0.012, 0.076), 0.007);
+  float rails = min(min(railHi, railHiS), min(railLo, railLoS));
+  return min(min(min(jamb, casing), min(min(sill, apron), min(mv, mh))), rails);
+}
+float sdCurtain(vec3 p){
+  float fold = 0.040*sin(p.x*19.0 + 1.2*sin(p.y*1.7 + 0.4)) + 0.014*sin(p.x*41.0 + p.y*2.1 + 1.7);
+  float zs = -3.105 + fold;
+  float d = abs(p.z - zs) - 0.010;
+  d = max(d, p.x - (-1.275));
+  d = max(d, -2.65 - p.x);
+  d = max(d, p.y - 1.85);
+  d = max(d, -2.2 - p.y);
+  return d;
+}
+float sdMug(vec3 p){
+  vec3 q = p - MUG_P;
+  float r = length(q.xz);
+  float body = max(r - MUG_R, abs(q.y - MUG_H*0.5) - MUG_H*0.5);
+  float inner = max(r - MUG_IN_R, 0.030 - q.y);
+  body = max(body, -inner) - 0.007;
+  vec3 h = q - vec3(MUG_HCX, MUG_HCY, 0.0);
+  // slightly oval, hand-pulled handle
+  float ring = length(vec2(length(h.xy*vec2(1.0, 0.93)) - MUG_HR, h.z)) - MUG_HT;
+  return min(body, ring);
+}
+float sdCoffee(vec3 p){
+  vec3 q = p - MUG_P;
+  float r = length(q.xz);
+  return max(r - 0.075, abs(q.y - MUG_RIM_Y) - 0.004);
+}
+float sdCandle(vec3 p){
+  vec3 q = p - CANDLE_P;
+  float r = length(q.xz);
+  float jar = max(r - 0.034, abs(q.y - 0.042) - 0.042) - 0.003;
+  float wax = max(r - 0.029, abs(q.y - 0.054) - 0.005);
+  return min(jar, wax);
+}
+float sdTree(vec3 p){
+  vec3 q = p - TREE_BASE;
+  float t = q.y / TREE_H;
+  float tc = clamp(t, 0.0, 1.0);
+  float r = length(q.xz);
+  float ang = atan(q.x, q.z);
+  float u, ti;
+  float R = treeSurfR(tc, ang, u, ti);
+  float dRad = (r - R)*0.32;
+  float dTree = max(dRad, max(q.y - TREE_H, -q.y - 0.05));
+  float dTrunk = max(r - 0.040, abs(q.y + 0.16) - 0.21);
+  return min(dTree, dTrunk);
+}
+
+vec2 mapInt(vec3 p){
+  vec2 res = vec2(sdWall(p), 0.0);
+  float d;
+  d = sdWood(p);    if (d < res.x) res = vec2(d, 1.0);
+  d = sdCurtain(p); if (d < res.x) res = vec2(d, 2.0);
+  d = sdMug(p);     if (d < res.x) res = vec2(d, 3.0);
+  d = sdCoffee(p);  if (d < res.x) res = vec2(d, 4.0);
+  d = sdCandle(p);  if (d < res.x) res = vec2(d, 5.0);
+  d = sdTree(p);    if (d < res.x) res = vec2(d, 6.0);
+  return res;
+}
+bool traceInt(vec3 ro, vec3 rd, out float tHit, out int id){
+  float t = 0.02; id = -1;
+  for (int i = 0; i < 72; i++){
+    vec3 p = ro + rd*t;
+    vec2 h = mapInt(p);
+    if (h.x < 0.0009 + 0.0007*t){ tHit = t; id = int(h.y); return true; }
+    t += max(h.x*0.74, 0.0035);
+    if (t > 6.4) break;
+  }
+  return false;
+}
+vec3 calcNormal(vec3 p){
+  vec2 e = vec2(1.0, -1.0)*0.0011;
+  return normalize(e.xyy*mapInt(p + e.xyy).x + e.yyx*mapInt(p + e.yyx).x + e.yxy*mapInt(p + e.yxy).x + e.xxx*mapInt(p + e.xxx).x);
+}
+vec3 calcNormalTree(vec3 p){
+  vec2 e = vec2(1.0, -1.0)*0.0016;
+  return normalize(e.xyy*sdTree(p + e.xyy) + e.yyx*sdTree(p + e.yyx) + e.yxy*sdTree(p + e.yxy) + e.xxx*sdTree(p + e.xxx));
+}
+
+vec3 skyColor(vec3 rd);
+
+// ---------------- lighting ----------------
+// treeShad > 0.5: the shading point is on the tree -> bulbs are self-shadowed by the canopy
+// chord and occluded by the ornaments.
+vec3 lightScene(vec3 p, vec3 n, vec3 v, float rough, float wrap, out vec3 spc, float treeShad){
+  float shin = mix(700.0, 8.0, rough);
+  vec3 dif = vec3(0.0); spc = vec3(0.0);
+  for (int i = 0; i < NB; i++){
+    vec3 lp, lc; float lr;
+    bulbEmit(i, uTime, lp, lc, lr);
+    vec3 L = lp - p;
+    float d2 = dot(L, L);
+    L *= inversesqrt(d2 + 1e-4);
+    float att = (treeShad > 0.5) ? 1.0/(0.060 + d2*5.0 + d2*d2*60.0) : 1.0/(0.16 + d2*6.4);
+    float ndl = dot(n, L);
+    float occl = 1.0;
+    if (treeShad > 0.5 && ndl > -0.25){
+      // canopy chord test: if the straight line from p to the bulb dips inside the fir, it's shadowed
+      vec3 qm = mix(p, lp, 0.62);
+      float tq = (qm.y - TREE_BASE.y)/TREE_H;
+      if (tq > 0.0 && tq < 1.0){
+        float uq, tiq;
+        float Rq = treeSurfR(tq, atan(qm.x - TREE_BASE.x, qm.z - TREE_BASE.z), uq, tiq);
+        float pen = Rq - length(qm.xz - TREE_BASE.xz);
+        occl = 1.0 - 0.72*smoothstep(0.018, 0.065, pen);
+      }
+      // ornaments block the bulb light too (soft round shadow)
+      vec3 dv = lp - p; float dl2 = max(dot(dv, dv), 1e-4);
+      for (int k = 0; k < 11; k++){
+        vec3 op; float orad; int ok;
+        ornamentInfo(k, op, orad, ok);
+        float tt = clamp(dot(op - p, dv)/dl2, 0.0, 1.0);
+        float dd = length(p + dv*tt - op);
+        occl *= 1.0 - 0.45*smoothstep(orad*1.02, orad*0.72, dd)*smoothstep(0.05, 0.22, tt);
+      }
+    }
+    dif += lc * (att * max(ndl + wrap, 0.0) * occl);
+    vec3 H = normalize(L + v);
+    spc += lc * (att * pow(max(dot(n, H), 0.0), shin) * max(ndl, 0.0) * occl);
+  }
+  dif *= 0.12; spc *= 0.12;
+  {
+    vec3 lp = CANDLE_P + vec3(0.0, 0.088, 0.0);
+    float ph = phase();
+    float fl = 0.84 + 0.11*sin(ph*3.0) + 0.05*sin(ph*7.0 + 1.3) + 0.04*sin(ph*11.0 + 0.4);
+    vec3 lc = vec3(1.0, 0.56, 0.24) * (2.7*fl);
+    vec3 L = lp - p; float d2 = dot(L, L); L *= inversesqrt(d2 + 1e-4);
+    float att = 1.0/(0.015 + d2*16.0);
+    float ndl = max(dot(n, L) + wrap*0.5, 0.0);
+    dif += lc * (att*ndl*0.46);
+    vec3 H = normalize(L + v);
+    spc += lc * (att * pow(max(dot(n, H), 0.0), shin) * max(ndl, 0.0) * 0.46);
+  }
+  {
+    // cool winter-sky fill through the glass (drives the blue side of the warm/cool contrast)
+    float ndl = max(dot(n, MOON_DIR), 0.0);
+    float wrapM = max(dot(n, MOON_DIR)*0.72 + 0.28, 0.0);
+    dif += vec3(0.16, 0.28, 0.62) * (ndl*0.38 + wrapM*0.12);
+    vec3 H = normalize(MOON_DIR + v);
+    spc += vec3(0.34, 0.52, 0.90) * (pow(max(dot(n, H), 0.0), shin) * 0.24 * max(ndl, 0.0));
+  }
+  dif += vec3(0.0028, 0.0032, 0.0046);
+  return dif;
+}
+
+// ---------------- materials ----------------
+vec3 roomBounce(vec3 p, vec3 n){
+  vec3 b = vec3(0.0);
+  // broad warm glow thrown by the lit tree (inverse-square from the tree's centre of light)
+  vec3 Lt = vec3(0.82, 0.10, -1.55) - p;
+  float dt = dot(Lt, Lt);
+  b += vec3(1.00, 0.68, 0.40) * (1.55*(0.55 + 0.45*dot(n, Lt*inversesqrt(dt + 1e-4)))/(0.32 + dt*1.45));
+  // candle pool on wall, sill and wainscot (tight, drops off fast)
+  vec3 Lc = CANDLE_P + vec3(0.0, 0.14, 0.08) - p;
+  float dc = dot(Lc, Lc);
+  b += vec3(1.00, 0.58, 0.28) * (0.90*(0.50 + 0.50*dot(n, Lc*inversesqrt(dc + 1e-4)))/(0.16 + dc*3.6));
+  // cool winter-night spill coming off the window (weak, only near the pane)
+  b += vec3(0.11, 0.21, 0.52) * (0.012 + 0.050*smoothstep(0.55, -0.5, n.z));
+  return b;
+}
+vec3 shadeWall(vec3 p, vec3 n, vec3 v){
+  // fine matte paper / linen weave of the wallpaper (high frequency, low contrast) - no paint-like blobs
+  float weave = vnoise(p.xy*vec2(540.0, 480.0));
+  float weave2 = vnoise(p.xy*vec2(450.0, 580.0) + 7.0);
+  float fibre = vnoise(p.xy*vec2(980.0, 130.0));
+  vec3 npw = vec3(vnoise3(p*260.0), vnoise3(p*260.0 + 5.1), 0.0) - 0.5;
+  vec3 nW = normalize(n + npw*0.055 + vec3(weave - 0.5, weave2 - 0.5, 0.0)*0.045);
+  // dark satin-stripe wallpaper: crisp printed band + thin line + soft damask motif
+  float sx = p.x/0.185;
+  float band = 0.5 + 0.5*cos(sx*TAU);
+  float bandC = smoothstep(0.46, 0.56, band);
+  float line = smoothstep(0.90, 0.995, abs(sin(sx*PI)));
+  float motif = smoothstep(0.52, 0.78, vnoise(vec2(sx*2.0, p.y*5.2)))*smoothstep(0.58, 0.86, vnoise(vec2(sx*6.0 + 3.0, p.y*11.0 + 1.0)));
+  float paper = 0.72 + 0.28*mix(band, bandC, 0.65) + 0.14*line + 0.14*motif;
+  paper *= 0.965 + 0.066*(weave*weave2*4.0 - 1.0);
+  paper *= 0.975 + 0.05*fibre;
+  // a breath of age: very low contrast tone drift so it stays matte paper, not watercolour
+  float toneP = vnoise(p.xy*vec2(1.3, 1.1) + 5.0);
+  vec3 alb = vec3(0.100, 0.086, 0.070) * paper;
+  alb *= mix(vec3(0.94, 0.97, 1.03), vec3(1.04, 1.00, 0.94), toneP);
+  // lower wainscot: vertical boards with grooves under the chair rail
+  if (p.y < -1.522){
+    float bx = fract(p.x/0.26 + 0.5);
+    float board = smoothstep(0.0, 0.05, bx)*smoothstep(1.0, 0.95, bx);
+    float gr = vnoise3(vec3(p.x*240.0, p.y*14.0, p.z*240.0))*0.65 + vnoise3(vec3(p.x*520.0, p.y*22.0, p.z*520.0))*0.35;
+    float scuff = smoothstep(0.62, 0.86, fbm2(p.xy*vec2(14.0, 52.0) + 2.0));
+    vec3 wcol = mix(vec3(0.012, 0.009, 0.008), vec3(0.080, 0.055, 0.038), board) * (0.78 + 0.42*gr);
+    wcol = mix(wcol, wcol*0.66 + vec3(0.024, 0.020, 0.016), scuff*0.45);
+    alb = wcol;
+  }
+  vec3 spc;
+  vec3 dif = lightScene(p, nW, v, 0.86, 0.0, spc, 0.0);
+  vec3 col = alb*(dif + roomBounce(p, nW)) + spc*0.10;
+  // satin sheen only in the grazing halo near the lit tree
+  float sheen = pow(1.0 - max(dot(nW, v), 0.0), 3.0);
+  col += alb * vec3(1.0, 0.55, 0.27) * (sheen*0.05*smoothstep(-1.5, 0.6, p.x));
+  // real falloff away from the two light sources (compressed range is what made it read as a wallpaper)
+  col *= mix(0.42, 1.0, smoothstep(-2.3, 0.9, p.x)) * mix(0.66, 1.0, smoothstep(-2.35, 0.4, p.y));
+  return col;
+}
+vec3 shadeWood(vec3 p, vec3 n, vec3 v){
+  vec3 g;
+  if (abs(n.y) > 0.55) g = vec3(1.0, 0.0, 0.0);
+  else if (abs(n.x) > 0.55) g = vec3(0.0, 1.0, 0.0);
+  else if (p.y > 0.84 || p.y < -0.875) g = vec3(1.0, 0.0, 0.0);
+  else g = vec3(0.0, 1.0, 0.0);
+  float al = dot(p, g);
+  vec3 q = p - g*al;
+  // cross-grain coordinate on the visible face: drives the straight growth-ring lines
+  float cr = (abs(n.y) > 0.55) ? p.z : ((abs(g.y) > 0.5) ? p.x : p.y);
+  float warp = vnoise3(q*3.0 + 2.0);
+  // long straight flat-sawn grain: very fine across the grain, stretched far along it
+  float s1 = vnoise3(vec3(q.x*380.0, al*5.5, q.z*380.0) + warp*1.2);
+  float s2 = vnoise3(vec3(q.x*130.0, al*2.6, q.z*130.0) + 4.0 + warp);
+  float s3 = vnoise3(vec3(q.x*900.0, al*13.0, q.z*900.0) + 9.0);
+  // straight ring lines running along the board (period ~2 cm and ~7 mm), faded in and out along the length
+  float warp2 = vnoise3(vec3(q.x*22.0, al*1.6, q.z*22.0) + 7.0);
+  float warp3 = vnoise3(vec3(q.x*55.0, al*4.0, q.z*55.0) + 21.0);
+  float rg1 = 0.5 + 0.5*sin(cr*300.0 + warp*14.0 + warp2*10.0 + warp3*3.0 + s2*4.0);
+  float rg2 = 0.5 + 0.5*sin(cr*880.0 + warp*22.0 + warp2*17.0 + 2.0 + s1*3.0);
+  float ringMask = smoothstep(0.28, 0.72, s2*0.6 + warp3*0.5);
+  // open pores: tiny dark dashes along the grain
+  float pore = smoothstep(0.78, 0.96, s3*0.62 + s1*0.52);
+  float tone = clamp(0.28 + (0.17*rg1 + 0.06*rg2)*ringMask + 0.40*(s1 - 0.5) + 0.34*(s2 - 0.5) + 0.16*(s3 - 0.5), 0.0, 1.0);
+  vec3 alb = mix(vec3(0.048, 0.030, 0.018), vec3(0.268, 0.186, 0.128), tone);
+  alb *= 0.88 + 0.24*s1;
+  alb *= 1.0 - 0.42*pore;
+  // varnish: thin and slightly uneven, dust settled on upward faces, a few fine scratches
+  float varn = fbm3(p*6.0 + 1.0);
+  alb *= 0.90 + 0.16*varn;
+  float dustK = smoothstep(0.45, 0.95, n.y);
+  float dust = dustK*(0.35 + 0.65*fbm3(p*42.0));
+  alb = mix(alb, alb*0.80 + vec3(0.060, 0.053, 0.044), dust*0.42);
+  float sc1 = vnoise(vec2(dot(p.xy, vec2(0.95, 0.31))*2.3, dot(p.xy, vec2(-0.31, 0.95))*260.0));
+  float sc2 = vnoise(vec2(dot(p.xy, vec2(0.62, -0.78))*3.1 + 4.0, dot(p.xy, vec2(0.78, 0.62))*340.0));
+  float scratch = max(smoothstep(0.955, 0.995, sc1), smoothstep(0.965, 0.997, sc2)*0.8);
+  alb = mix(alb, alb*0.70 + vec3(0.055, 0.040, 0.027), scratch*0.16);
+  // grain relief: bumps run along the grain -> normal tilts at the fibre scale only
+  vec3 ng = vec3(vnoise3(vec3(q.x*760.0, al*18.0, q.z*760.0)) - 0.5,
+                 vnoise3(vec3(q.x*760.0 + 4.0, al*18.0, q.z*760.0 + 4.0)) - 0.5, 0.0);
+  vec3 n2 = normalize(n + vec3(s1 - 0.5, s2 - 0.5, s3 - 0.5)*0.12 + ng*0.10);
+  float rough = clamp(0.13 + 0.16*smoothstep(0.35, 0.78, varn) + 0.34*dust + 0.10*pore + 0.08*scratch, 0.05, 0.92);
+  vec3 spc;
+  vec3 dif = lightScene(p, n2, v, rough, 0.0, spc, 0.0);
+  vec3 col = alb*(dif + roomBounce(p, n2)*0.22) + spc*0.55;
+  col += alb * (0.08 * pow(1.0 - max(dot(n, v), 0.0), 4.0));
+  // contact AO on the sill where the mug and candle sit
+  if (p.y > SILL_Y - 0.005){
+    vec2 dq = p.xz - MUG_P.xz;
+    float dm = max(length(dq*vec2(1.0, 0.85)) - (MUG_R + 0.006), 0.0);
+    float dc = max(length(p.xz - CANDLE_P.xz) - 0.039, 0.0);
+    float onSill = smoothstep(0.05, 0.004, abs(p.y - SILL_Y));
+    float aoM = 1.0 - (0.62*exp(-dm*dm*95.0) + 0.50*exp(-dc*dc*220.0))*onSill;
+    // cast shadow direction: warm candle sits right of the mug -> shadow falls to the left
+    float shx = smoothstep(0.0, -0.10, dq.x + 0.02) * exp(-dm*dm*30.0);
+    col *= clamp(aoM - 0.22*shx*onSill, 0.0, 1.0);
+  }
+  return col;
+}
+vec3 shadeCurtain(vec3 p, vec3 n, vec3 v){
+  // heavy velvet: weave bump + uneven dye + dust
+  float wv = vnoise(p.xy*vec2(320.0, 190.0));
+  float wv2 = vnoise(p.xy*vec2(190.0, 320.0));
+  vec3 nC = normalize(n + vec3(wv - 0.5, wv2 - 0.5, 0.0)*0.22 + (vec3(vnoise3(p*90.0), vnoise3(p*90.0 + 4.0), vnoise3(p*90.0 + 8.0)) - 0.5)*0.30);
+  float dye = fbm2(p.xy*vec2(4.0, 2.2) + 1.0);
+  vec3 alb = vec3(0.145, 0.045, 0.034) * (0.78 + 0.40*dye) * (0.86 + 0.26*wv);
+  vec3 spc;
+  vec3 dif = lightScene(p, nC, v, 0.78, 0.1, spc, 0.0);
+  float sheen = pow(1.0 - max(dot(nC, v), 0.0), 2.2);
+  vec3 col = alb*dif + spc*0.05 + vec3(0.95, 0.42, 0.20)*(sheen*0.055*(0.4 + 0.6*smoothstep(-2.2, -0.5, p.x)));
+  return col;
+}
+vec3 shadeMug(vec3 p, vec3 n, vec3 v){
+  vec3 q = p - MUG_P;
+  float r = length(q.xz);
+  float ang = atan(q.x, q.z);
+  float innerMask = smoothstep(MUG_R - 0.004, MUG_IN_R + 0.006, r);
+  // the hand-pulled handle is a torus in the xy-plane (z near 0): identify it by its own ring distance
+  vec3 hh = q - vec3(MUG_HCX, MUG_HCY, 0.0);
+  float ringDist = abs(length(vec2(length(hh.xy*vec2(1.0, 0.93)) - MUG_HR, hh.z)) - MUG_HT);
+  float handleMask = 1.0 - smoothstep(0.0015, 0.008, ringDist);
+  // glazed ceramic: glassy smooth surface. Only the faintest wheel-throwing rings and
+  // a whisper of glaze flow remain in the normal - no clay mottling, no flecks.
+  float ringN = sin(q.y*205.0 + 0.55*sin(ang*2.0 + q.y*17.0));
+  vec3 np = vec3(vnoise3(p*34.0), vnoise3(p*34.0 + 3.1), vnoise3(p*34.0 + 7.7)) - 0.5;
+  vec3 n2 = normalize(n + vec3(0.0, ringN*0.030, 0.0)*smoothstep(0.004, 0.02, q.y)*(1.0 - handleMask)
+                       + np*0.028);
+  // ivory glaze with a nearly uniform body; only a very slight kiln tone drift
+  float g = fbm3(p*7.0);
+  vec3 alb = vec3(0.660, 0.625, 0.555) * (0.965 + 0.06*g);
+  // rim lip: thinner glaze (slightly warmer/brighter); interior slightly deeper and cooler
+  float rimK = smoothstep(MUG_H - 0.014, MUG_H, q.y)*(1.0 - innerMask);
+  alb = mix(alb, vec3(0.70, 0.60, 0.45), rimK*0.45);
+  alb *= 1.0 - 0.12*innerMask;
+  float rough = 0.055 + 0.025*smoothstep(0.35, 0.9, g);
+  vec3 spc;
+  vec3 dif = lightScene(p, n2, v, rough, 0.0, spc, 0.0);
+  // cavity AO: base contact on the sill, inner wall deepens toward the coffee
+  float ao = mix(0.46, 1.0, smoothstep(0.0, 0.062, q.y));
+  ao *= mix(1.0, mix(0.38, 1.0, smoothstep(0.04, 0.168, q.y)), innerMask);
+  // handle: the inner side facing the body and the underside sit in shadow; contact at the joints
+  if (handleMask > 0.001){
+    vec2 hr = q.xy - vec2(MUG_HCX, MUG_HCY);
+    float hrl = max(length(hr), 1e-4);
+    float side = dot(normalize(vec2(n.x, n.y) + 1e-5), -hr/hrl);   // > 0 faces the ring centre
+    float join = exp(-pow(max(r - MUG_R, 0.0)/0.022, 2.0));
+    float aoH = mix(1.0, 0.32, clamp(side, 0.0, 1.0)*0.85 + join*0.45);
+    aoH *= mix(0.52, 1.0, smoothstep(-0.55, 0.35, n.y));
+    ao = mix(ao, aoH*0.86, handleMask);
+  }
+  vec3 col = alb*(dif + roomBounce(p, n2)*0.14)*ao + spc*2.6*ao;
+  // glossy dielectric reflection: clean rectangular window sky on the curve + cool Fresnel sheen
+  vec3 rdv = reflect(-v, n2);
+  float F0 = 0.045;
+  float fr = F0 + (1.0 - F0)*pow(1.0 - max(dot(n2, v), 0.0), 5.0);
+  vec3 env;
+  if (rdv.z < -0.02){
+    float tg = (GLASS_Z - p.z)/rdv.z;
+    vec3 ph = p + rdv*tg;
+    vec2 pl = ph.xy - vec2(WIN_CX, WIN_CY);
+    if (abs(pl.x) < WIN_HX - 0.02 && abs(pl.y) < WIN_HY - 0.02){
+      bool bar = (abs(pl.x) < PXM + 0.012 || abs(pl.y - MUNTIN_Y) < PYM + 0.012);
+      env = bar ? vec3(0.012, 0.010, 0.010) : (skyColor(rdv)*1.45 + vec3(0.016, 0.028, 0.060));
+    } else env = vec3(0.030, 0.020, 0.012);
+  } else {
+    env = vec3(0.040, 0.024, 0.012) + vec3(0.05, 0.03, 0.015)*max(rdv.y, 0.0);
+  }
+  // sharp warm glint of the candle flame on the right flank (narrow mirror lobe)
+  vec3 Lfl = CANDLE_P + vec3(0.0, 0.080, 0.0) - p;
+  float dfl = length(Lfl); Lfl /= dfl;
+  vec3 Hf = normalize(Lfl + v);
+  float glint = pow(max(dot(n2, Hf), 0.0), 320.0);
+  float glintWide = pow(max(dot(n2, Hf), 0.0), 36.0);
+  col += env*fr*2.2*ao;
+  col += vec3(1.0, 0.62, 0.28)*(glint*4.2 + glintWide*0.12)*ao;
+  col += alb*vec3(1.0, 0.55, 0.25)*(0.035*smoothstep(0.05, 0.0, q.y));   // warm wood bounce at the base
+  return col;
+}
+vec3 shadeCoffee(vec3 p, vec3 n, vec3 v){
+  vec3 q = p - MUG_P;
+  // crema oil slick on the surface
+  vec3 nc = normalize(n + (vec3(fbm2(q.xz*60.0) - 0.5, 0.0, fbm2(q.xz*60.0 + 5.0) - 0.5))*0.22);
+  vec3 spc;
+  vec3 dif = lightScene(p, nc, v, 0.03, 0.0, spc, 0.0);
+  float crema = smoothstep(0.45, 0.75, fbm2(q.xz*45.0 + 1.0));
+  return vec3(0.035, 0.017, 0.009)*dif + spc*5.0 + vec3(0.004, 0.002, 0.001) + vec3(0.040, 0.022, 0.010)*crema*0.06;
+}
+vec3 shadeCandle(vec3 p, vec3 n, vec3 v){
+  vec3 q = p - CANDLE_P;
+  float r = length(q.xz);
+  float ph = phase();
+  float fl = 0.84 + 0.11*sin(ph*3.0) + 0.05*sin(ph*7.0 + 1.3);
+  vec3 spc;
+  vec3 dif = lightScene(p, n, v, 0.10, 0.0, spc, 0.0);
+  // ---- molten wax pool on top: glossy, translucent near the flame, crisp wick stub
+  if (n.y > 0.45 && r < 0.0305 && q.y > 0.052){
+    vec3 alb = vec3(0.96, 0.86, 0.66);
+    vec3 col = alb*dif*0.75 + spc*0.55;
+    float hot = exp(-r*r/0.000040);
+    float mid = exp(-r*r/0.00055);
+    float pool = exp(-r*r/0.0011);
+    col += (vec3(1.0, 0.43, 0.09)*0.32 + vec3(1.0, 0.64, 0.26)*0.55*mid + vec3(1.0, 0.86, 0.52)*0.50*pool + vec3(1.0, 0.92, 0.66)*1.5*hot)*fl;
+    float wickK = smoothstep(0.0044, 0.0016, r);
+    col = mix(col, vec3(0.012, 0.008, 0.005) + vec3(0.30, 0.08, 0.01)*exp(-r*r/0.000005), wickK*step(0.0608, q.y));
+    col += vec3(1.0, 0.70, 0.34)*(smoothstep(0.0225, 0.0292, r)*0.32*fl);   // meniscus ring where wax climbs the glass
+    return col;
+  }
+  // ---- clear glass jar around the wax: translucent amber body, crisp flame streak + sky reflection
+  float wy = clamp(q.y/0.059, 0.0, 1.0);
+  vec3 waxCol = mix(vec3(0.34, 0.095, 0.022), vec3(0.95, 0.50, 0.16), wy*wy);
+  waxCol = mix(waxCol, vec3(1.0, 0.80, 0.50), exp(-abs(q.y - 0.059)*70.0)*0.65);
+  vec3 waxThrough = waxCol*(0.17 + 0.98*exp(-abs(q.y - 0.054)*24.0))*fl;
+  // thin bright meniscus where the melted wax climbs the glass
+  waxThrough += vec3(1.0, 0.72, 0.36)*0.32*exp(-abs(q.y - 0.059)*150.0)*fl;
+  vec3 airThrough = vec3(0.050, 0.020, 0.008)*(1.0 - 0.45*smoothstep(0.059, 0.084, q.y)) + vec3(1.0, 0.55, 0.20)*0.16*exp(-(q.y - 0.059)*85.0);
+  vec3 throughGlass = mix(waxThrough, airThrough, smoothstep(0.0565, 0.0625, q.y));
+  float cosI = max(dot(n, v), 0.0);
+  float Fg = 0.05 + 0.95*pow(1.0 - cosI, 5.0);
+  vec3 rdir = reflect(-v, n);
+  vec3 env = vec3(0.030, 0.020, 0.010);
+  if (rdir.z < -0.02){
+    float tg = (GLASS_Z - p.z)/rdir.z;
+    vec3 ph2 = p + rdir*tg;
+    vec2 pl = ph2.xy - vec2(WIN_CX, WIN_CY);
+    if (abs(pl.x) < WIN_HX && abs(pl.y) < WIN_HY) env = skyColor(rdir)*1.5 + vec3(0.015, 0.025, 0.050);
+  }
+  // the flame mirrored in the glass wall: a narrow vertical streak (+ its softer skirt)
+  vec3 Lf = normalize(CANDLE_P + vec3(0.0, 0.080, 0.0) - p);
+  vec3 Hf = normalize(Lf + v);
+  float sN = max(dot(n, Hf), 0.0);
+  float streak = pow(sN, 900.0);
+  float skirt = pow(sN, 70.0);
+  vec3 col = throughGlass*(1.0 - Fg) + env*Fg*1.15 + spc*0.45;
+  col += vec3(1.0, 0.86, 0.60)*(streak*5.5 + skirt*0.20)*fl;
+  // bright shoulder / lip ring at the top of the glass and the base contact shadow
+  col += vec3(1.0, 0.80, 0.52)*(smoothstep(0.0812, 0.0838, q.y)*(0.08 + 0.50*pow(1.0 - cosI, 2.0))*fl);
+  col *= mix(0.50, 1.0, smoothstep(0.0, 0.014, q.y));
+  return col;
+}
+vec3 shadeTree(vec3 p, vec3 n, vec3 v){
+  vec3 qt = p - TREE_BASE;
+  float tr = clamp(qt.y/TREE_H, 0.0, 1.0);
+  float ang = atan(qt.x, qt.z);
+  float u, ti;
+  treeSurfR(tr, ang, u, ti);
+  float rxz = length(qt.xz);
+  float env = treeBaseR(tr) + 0.03;
+  float radial = clamp(rxz/env, 0.0, 1.25);
+  float av = treeArms(ang, ti, u);
+
+  float n1 = fbm3(p*14.0);
+  float nf = vnoise3(p*vec3(150.0));
+  float nf2 = vnoise3(p*vec3(390.0));
+  float n2v = vnoise3(p*110.0);
+  float tone = clamp(0.15 + n1*0.75 + (nf - 0.5)*1.10 + (nf2 - 0.5)*0.80, 0.0, 1.0);
+  vec3 alb = mix(vec3(0.0014, 0.0090, 0.0072), vec3(0.0048, 0.0440, 0.0265), tone);
+  alb *= 0.42 + 0.96*n2v;
+
+  // radial needle strands (run along the boughs, not isotropic fuzz)
+  float strand  = vnoise(vec2(ang*95.0 + 2.0*nf, tr*26.0 + u*4.0));
+  float strand2 = vnoise(vec2(ang*210.0 + 5.0, tr*60.0 + 1.0));
+  alb *= 0.76 + 0.48*strand;
+
+  // rough needle micro normals: broad bough clumps + per-needle spikes + radial strands
+  vec3 np  = vec3(fbm3(p*34.0), fbm3(p*34.0 + vec3(9.0)), fbm3(p*34.0 + vec3(17.0))) - 0.5;
+  vec3 np2 = vec3(vnoise3(p*170.0), vnoise3(p*170.0 + vec3(11.3)), vnoise3(p*170.0 + vec3(5.9))) - 0.5;
+  vec3 trad = normalize(vec3(qt.x, 0.0, qt.z) + vec3(1e-5, 0.0, 0.0));
+  vec3 ttan = vec3(trad.z, 0.0, -trad.x);
+  vec3 n2 = normalize(n + np*1.25 + np2*0.55 + (ttan*(strand - 0.5) + trad*(strand2 - 0.5)*0.6)*0.55);
+
+  // cavity / self occlusion: tucked top of each tier, valleys between boughs, interior, needle clumps
+  float aoTier = mix(0.18, 1.0, smoothstep(0.95, 0.12, u));
+  float aoArm  = mix(0.30, 1.0, smoothstep(0.05, 0.75, av));
+  float aoRad  = mix(0.42, 1.0, smoothstep(0.25, 0.88, radial));
+  float aoNeed = 0.55 + 0.45*nf;
+  float ao = aoTier*aoArm*aoRad*aoNeed;
+
+  vec3 spc;
+  vec3 dif = lightScene(p, n2, v, 0.70, 0.10, spc, 1.0);
+  vec3 col = alb*dif*2.1*ao + spc*0.72*ao;
+  // warm amber scatter right around the bulbs: tight golden glow on the needle tips nearest each bulb
+  float df2 = dif.r*dif.r;
+  col += vec3(1.0, 0.46, 0.14)*(df2*0.005/(1.0 + df2*0.07))*(0.20 + 0.80*ao);
+  // cool-green ambient bounce from the room, only where exposed
+  col += alb*vec3(0.30, 0.44, 0.36)*(0.07*ao);
+
+  // cool moon/sky spill coming through the window: rim + diffuse on the left flank and needle tips
+  vec3 Lw = normalize(vec3(-0.50, 0.28, -0.82));
+  vec3 qw = p + Lw*0.13;
+  float tw = (qw.y - TREE_BASE.y)/TREE_H;
+  float occW = 1.0;
+  if (tw > 0.0 && tw < 1.0){
+    float uw, tiw;
+    float Rw = treeSurfR(tw, atan(qw.x - TREE_BASE.x, qw.z - TREE_BASE.z), uw, tiw);
+    occW = 1.0 - 0.92*smoothstep(0.004, 0.032, Rw - length(qw.xz - TREE_BASE.xz));
+  }
+  float ndw = max(dot(n2, Lw), 0.0)*occW;
+  float fres = pow(1.0 - max(dot(n2, v), 0.0), 2.4);
+  float tipK = (0.28 + 0.72*smoothstep(0.40, 0.95, radial))*(0.40 + 0.60*smoothstep(0.05, 0.80, av));
+  vec3 cool = vec3(0.28, 0.40, 0.78);
+  float tipN = 0.35 + 0.65*nf;                       // needle-level sparkle instead of painted patches
+  col += cool*ndw*(alb*2.0 + vec3(0.008, 0.013, 0.028))*tipK*tipN*(0.40 + 0.60*ao)*0.12;
+  col += cool*pow(fres, 1.8)*(0.10 + 0.90*ndw)*tipK*tipN*(0.30 + 0.70*ao)*0.28;
+  return col;
+}
+vec3 shadeOrnament(vec3 p, vec3 n, vec3 rd, int kind){
+  vec3 v = -rd;
+  vec3 spc;
+  vec3 dif = lightScene(p, n, v, 0.08, 0.0, spc, 0.0);
+  // the nearest tree bulbs would otherwise blow the sphere out: compress their near-field
+  dif = dif/(1.0 + 0.55*dif);
+  spc = spc/(1.0 + 0.10*spc);
+  vec3 r = reflect(rd, n);
+  vec3 env;
+  if (r.z < -0.02){
+    vec3 pp = p + r*((GLASS_Z - p.z)/r.z);
+    if (abs(pp.x - WIN_CX) < WIN_HX && abs(pp.y - WIN_CY) < WIN_HY) env = skyColor(r)*1.6 + vec3(0.02, 0.03, 0.05);
+    else env = vec3(0.035, 0.032, 0.034);
+  } else {
+    env = vec3(0.06, 0.038, 0.02) + vec3(0.30, 0.14, 0.06)*max(r.y, 0.0);
+  }
+  float fr = pow(1.0 - max(dot(n, v), 0.0), 5.0);
+  vec3 col;
+  if (kind == 0){
+    vec3 f0 = vec3(1.0, 0.74, 0.30);
+    col = f0*env*(0.55 + 0.45*fr)*2.10 + spc*2.2 + f0*dif*0.07;
+  } else if (kind == 1){
+    vec3 f0 = vec3(0.62, 0.028, 0.020);
+    float F = 0.10 + 0.90*pow(1.0 - max(dot(n, v), 0.0), 4.0);
+    col = f0*(env*0.45 + dif*0.10) + vec3(1.0, 0.55, 0.35)*env*F*1.30 + spc*2.8 + vec3(0.55, 0.025, 0.012)*(0.18*(0.4 + 0.6*min(dif.g*25.0, 1.0)));
+  } else if (kind == 2){
+    col = vec3(0.80, 0.81, 0.84)*(dif*0.10 + 0.026) + env*(0.10 + 0.70*fr)*2.1 + spc*3.2 + vec3(0.30, 0.45, 0.85)*(fr*0.26 + 0.05);
+  } else {
+    vec3 f0 = vec3(0.84, 0.40, 0.18);
+    col = f0*env*(0.5 + 0.5*fr)*1.8 + spc*2.1 + f0*dif*0.07;
+  }
+  return col;
+}
+
+// ---------------- outside world ----------------
+vec3 skyColor(vec3 rd){
+  float ph = phase();
+  float y = rd.y;
+  // deep, clear winter-night sky (saturated cerulean-slate blue; camera exposes for the firelight inside)
+  vec3 zen = vec3(0.0028, 0.0090, 0.0360);
+  vec3 mid = vec3(0.0082, 0.0235, 0.0750);
+  vec3 hor = vec3(0.0190, 0.0400, 0.1150);
+  vec3 c = mix(mid, zen, smoothstep(0.05, 0.60, y));
+  c = mix(hor, c, smoothstep(-0.03, 0.20, y));
+  float md = max(dot(rd, MOON_DIR), 0.0);
+  vec2 cuv = rd.xz / max(rd.y + 0.20, 0.055) * 0.62;
+  cuv += vec2(0.035*sin(ph), 0.022*cos(ph));
+  float cl = fbm2(cuv*1.15 + 3.0);
+  float cl2 = fbm2(cuv*2.9 - 1.2);
+  float cm = smoothstep(0.38, 0.86, cl*0.72 + cl2*0.42);
+  // moon veiled behind the cloud deck: a patchy, diffused glow only - no hard disc
+  float cLit = pow(md, 6.0);
+  vec3 cloudCol = mix(vec3(0.0062, 0.0138, 0.0420), vec3(0.075, 0.115, 0.235), clamp(cl2*0.70 + cLit*1.10*(0.55 + 0.60*cl), 0.0, 1.0));
+  c = mix(c, cloudCol, cm*0.86);
+  c += vec3(0.19, 0.27, 0.52) * (pow(md, 170.0)*0.24 + pow(md, 30.0)*0.055 + pow(md, 6.0)*0.012) * (0.55 + 0.75*cl2 + 0.35*cl);
+  return c;
+}
+
+vec3 shadeLedgeSnow(vec3 p, vec3 n){
+  vec3 alb = vec3(0.80, 0.85, 0.95);
+  float md = max(dot(n, MOON_DIR)*0.8 + 0.2, 0.0);
+  vec3 col = alb * (vec3(0.13, 0.20, 0.40)*(md*0.80 + 0.10));
+  vec3 wp = vec3(WIN_CX, 0.02, -3.32);
+  vec3 L = wp - p; float d2 = dot(L, L); L *= inversesqrt(d2 + 1e-4);
+  float nl = dot(n, L)*0.6 + 0.4;
+  col += alb * vec3(1.0, 0.58, 0.28) * (max(nl, 0.0)*0.55/(0.25 + d2*2.4));
+  float sp = hash13(floor(p*900.0));
+  col += vec3(0.7, 0.85, 1.0) * step(0.992, sp) * 0.45 * (0.3 + md);
+  return col;
+}
+
+float sdSnowLedge(vec3 p){
+  float h = 0.026 + 0.020*sin(p.x*5.1 + 1.3) + 0.010*sin(p.x*13.7 + 0.4) + 0.006*sin(p.x*33.0 + 2.1);
+  float zn = clamp(1.0 - pow(abs(p.z + 3.452)/0.108, 2.0), 0.0, 1.0);
+  float xr = clamp((WIN_HX + 0.14 - abs(p.x - WIN_CX))/0.14, 0.0, 1.0);
+  float top = -0.958 + h*sqrt(zn)*smoothstep(0.0, 1.0, xr);
+  float d = (p.y - top)*0.80;
+  d = max(d, abs(p.z + 3.452) - 0.108);
+  d = max(d, abs(p.x - WIN_CX) - (WIN_HX + 0.14));
+  return d;
+}
+bool traceSnowLedge(vec3 ro, vec3 rd, out float tHit){
+  if (rd.y > 0.05 || rd.z > -0.02) return false;
+  float t0 = (-3.315 - ro.z)/rd.z;
+  float t1 = (-3.60 - ro.z)/rd.z;
+  if (t1 < t0) return false;
+  float t = t0;
+  for (int i = 0; i < 26; i++){
+    vec3 p = ro + rd*t;
+    float d = sdSnowLedge(p);
+    if (d < 0.0015){ tHit = t; return true; }
+    t += max(d*0.6, 0.004);
+    if (t > t1) break;
+  }
+  return false;
+}
+
+const float GY = -1.28;
+
+vec3 shadeOutside(vec3 ro, vec3 rd){
+  float el = asin(clamp(rd.y, -1.0, 1.0));
+  float az = atan(rd.x, -rd.z);
+  vec3 fogCol = vec3(0.0115, 0.0220, 0.0600);
+  vec3 c = skyColor(rd);
+
+  // ---- far mountain range: soft 2D snow/rock breakup (no horizontal banding), deep night blue
+  float r1 = fbmLight(vec2(az*1.9 + 4.1, 0.3));
+  float r2 = fbmLight(vec2(az*4.8 + 1.7, 2.3));
+  float r3 = fbmLight(vec2(az*11.0 + 8.2, 5.1));
+  float r4 = fbmLight(vec2(az*27.0 + 2.4, 6.6));
+  float hFar = 0.032 + 0.100*r1 + 0.050*r2 + 0.010*r3 + 0.0045*r4;
+  float hFarL = 0.032 + 0.100*fbmLight(vec2((az - 0.012)*1.9 + 4.1, 0.3)) + 0.050*fbmLight(vec2((az - 0.012)*4.8 + 1.7, 2.3)) + 0.008*fbmLight(vec2((az - 0.012)*11.0 + 8.2, 5.1));
+  float hFarR = 0.032 + 0.100*fbmLight(vec2((az + 0.012)*1.9 + 4.1, 0.3)) + 0.050*fbmLight(vec2((az + 0.012)*4.8 + 1.7, 2.3)) + 0.008*fbmLight(vec2((az + 0.012)*11.0 + 8.2, 5.1));
+  if (el < hFar){
+    float depth = clamp((hFar - el)/max(hFar, 0.02), 0.0, 1.0);
+    // wind-scoured snow fields and craggy dark rock bands (multi-scale so it reads as terrain, not gouache)
+    float sn = fbm2(vec2(az*26.0 + 3.0, el*52.0 + 5.0));
+    float sn2 = fbm2(vec2(az*70.0 + 1.0, el*96.0 + 11.0));
+    float sn3 = fbm2(vec2(az*190.0 + 4.0, el*240.0 + 7.0));
+    float streak = fbm2(vec2(az*18.0 + 7.0, el*11.0 + 2.0));
+    float ridge2 = 1.0 - abs(2.0*fbm2(vec2(az*44.0 + 9.0, el*30.0 + 1.0)) - 1.0);
+    float rockField = sn*0.46 + sn2*0.24 + streak*0.30 + ridge2*0.14 + (sn3 - 0.5)*0.20;
+    float rockMask = smoothstep(0.55, 0.67, rockField);
+    float slope = (hFarR - hFarL)/0.024;
+    float lit = clamp(0.40 - slope*3.8, 0.0, 1.0);
+    float grain = fbm2(vec2(az*150.0, el*190.0));
+    vec3 rock = vec3(0.0050, 0.0098, 0.0270);
+    vec3 snowy = vec3(0.0700, 0.1160, 0.2500);
+    vec3 mc = mix(snowy*(0.70 + 0.46*grain + 0.20*(sn3 - 0.5)), rock*(0.7 + 0.5*grain + 0.4*(sn3 - 0.5)), rockMask);
+    mc *= 0.30 + 0.34*smoothstep(0.0, 0.30, depth) + 0.95*lit;
+    mc += vec3(0.018, 0.030, 0.062)*lit*(1.0 - rockMask)*(0.6 + 0.8*grain);
+    // sparse snow-crystal sparkle on the lit slopes
+    float spkN = hash12(floor(vec2(az*1500.0, el*1500.0)));
+    mc += vec3(0.30, 0.44, 0.80)*step(0.988, spkN)*lit*(1.0 - rockMask)*0.55;
+    c = mix(mc, fogCol, 0.08 + 0.52*depth);
+  }
+
+  // ---- nearer forested ridge (second, lower range)
+  float hNear = 0.010 + 0.026*fbmLight(vec2(az*2.6 + 11.0, 7.7)) + 0.010*fbmLight(vec2(az*6.4 + 3.3, 1.4));
+  if (el < hNear && el > -0.004){
+    float d2 = clamp((hNear - el)/max(hNear, 0.012), 0.0, 1.0);
+    vec3 nc = mix(vec3(0.0040, 0.0080, 0.0220), vec3(0.0090, 0.0170, 0.0420), smoothstep(0.0, 0.5, d2));
+    c = mix(nc, fogCol, 0.34 + 0.42*d2);
+  }
+
+  // ---- snow ground
+  if (rd.y < -0.0004){
+    float tg = (GY - ro.y)/rd.y;
+    if (tg > 0.0){
+      vec3 gp = ro + rd*tg;
+      float f1 = fbm2(gp.xz*0.75 + 2.0);
+      float gx = fbm2((gp.xz + vec2(0.12, 0.0))*0.75 + 2.0) - f1;
+      float gz = fbm2((gp.xz + vec2(0.0, 0.12))*0.75 + 2.0) - f1;
+      float f2 = fbm2(gp.xz*1.7 + 7.0);
+      float f3 = fbm2(gp.xz*8.0 + 2.0);
+      float f4 = fbm2(gp.xz*30.0 + 5.0);
+      vec3 gn = normalize(vec3(-gx*1.25, 1.0, -gz*1.25));
+      vec3 alb = vec3(0.80, 0.85, 0.95);
+      float md = max(dot(gn, MOON_DIR), 0.0);
+      vec3 gc = alb * (vec3(0.046, 0.080, 0.195)*(0.62 + 0.38*md)) * (0.66 + 0.62*f2) * (0.84 + 0.30*f3) * (0.90 + 0.20*f4);
+      // warm window spill
+      vec3 wl = vec3(WIN_CX, -0.35, -3.45) - gp;
+      float wd2 = dot(wl, wl);
+      wl *= inversesqrt(wd2 + 1e-4);
+      float wdl = max(dot(gn, wl)*0.65 + 0.35, 0.0);
+      float watt = 1.0/(1.1 + wd2*0.55);
+      gc += alb * vec3(1.0, 0.56, 0.26) * (wdl*watt*0.62);
+      float spk = hash12(floor(gp.xz*vec2(170.0, 60.0)));
+      gc += vec3(0.55, 0.70, 0.95) * step(0.994, spk) * 0.45 * (1.0 - smoothstep(2.5, 16.0, tg)) * (0.4 + md);
+      float fog = 1.0 - exp(-tg*0.040);
+      gc = mix(gc, fogCol, fog*0.86);
+      c = gc;
+    }
+  }
+
+  // ---- distant fir forest standing on the horizon (dark band + two jagged treeline rows)
+  {
+    float hBand = 0.008 + 0.016*fbmLight(vec2(az*2.6 + 9.0, 4.4)) + 0.006*fbmLight(vec2(az*7.0, 1.2));
+    if (el < hBand && el > -0.004){
+      float ff = clamp(el/max(hBand, 0.008), 0.0, 1.0);
+      vec3 fc = mix(vec3(0.0058, 0.0125, 0.0330), vec3(0.0026, 0.0060, 0.0170), ff);
+      fc = mix(fc, fogCol, 0.55 - 0.12*ff);
+      c = mix(c, fc, smoothstep(-0.003, 0.003, el));
+    }
+    float warped = az + 0.014*fbmLight(vec2(az*5.0 + 3.1, 0.0));
+    float tlCov = 0.0; vec3 tlCol = vec3(0.0);
+    for (int row = 0; row < 2; row++){
+      float fr2 = float(row);
+      float sc = (row == 0) ? 44.0 : 72.0;
+      float ph = (row == 0) ? 0.0 : 7.3;
+      float cell = warped*sc + ph;
+      float cf = floor(cell);
+      float fr = fract(cell) - 0.5;
+      float ch = hash11(cf*1.31 + 3.7 + fr2*3.1);
+      float ch2 = hash11(cf*2.73 + 8.1 + fr2*1.7);
+      float baseH = hBand + 0.002;
+      float hT = baseH + (0.010 + 0.022*ch*ch + 0.007*ch2)*(row == 0 ? 1.0 : 0.70);
+      float ey = (el - baseH)/max(hT - baseH, 1e-3);
+      if (ey > 0.0 && ey < 1.0){
+        float hw = (0.30 + 0.20*ch2)*(row == 0 ? 1.0 : 0.85)*pow(1.0 - ey, 0.82);
+        hw *= 0.78 + 0.34*vnoise(vec2(fr*7.0 + cf*5.0 + fr2*3.0, el*70.0));
+        float cov = 1.0 - smoothstep(hw*0.72, hw, abs(fr));
+        cov *= smoothstep(0.0, 0.10, ey);
+        vec3 tc = mix(fogCol, vec3(0.0023, 0.0052, 0.0145), row == 0 ? 0.84 : 0.66);
+        tc += vec3(0.019, 0.034, 0.070)*smoothstep(0.15, -0.20, fr)*0.30;
+        if (cov > tlCov){ tlCov = cov; tlCol = tc; }
+      }
+    }
+    if (tlCov > 0.003) c = mix(c, tlCol, tlCov*0.96);
+  }
+
+  // ---- mid-ground firs rooted on the snowfield (world-anchored, fogged, fading into the drift)
+  {
+    float treeCov = 0.0; vec3 treeCol = vec3(0.0);
+    float moundCov = 0.0; vec3 moundCol = vec3(0.0);
+    for (int i = 0; i < 5; i++){
+      float fi = float(i);
+      float h1 = hash11(fi*7.31 + 2.1);
+      float h2 = hash11(fi*3.17 + 5.3);
+      float h3 = hash11(fi*5.73 + 8.7);
+      float azc = ((fi + 0.5)/5.0 - 0.5)*0.36 + (h1 - 0.5)*0.03;
+      float D = 10.5 + 5.0*h2;
+      float z0 = GLASS_Z - D;
+      float x0 = WIN_CX + tan(azc)*D*0.86;
+      float elTop = radians(1.2 + 5.2*h3);
+      float Hgt = (ro.y - GY) + D*tan(elTop);
+      float Wdt = Hgt*0.40*(0.85 + 0.30*h1);
+      float dx = x0 - ro.x, dz = ro.z - z0;
+      float dist = length(vec2(dx, dz));
+      float az0 = atan(dx, dz);
+      float elB = atan((GY - ro.y)/dist);
+      float elT = atan((GY + Hgt - ro.y)/dist);
+      float fog = 1.0 - exp(-dist*0.042);
+      if (el > elB - 0.024 && el < elT){
+        float t = clamp((el - elB)/max(elT - elB, 1e-3), 0.0, 1.0);
+        float hw = atan(0.5*Wdt/dist);
+        float prof = pow(max(1.0 - t, 0.0), 0.85);
+        float tiers = 1.0 - 0.28*fract(t*7.0 + 0.37 + h1*3.0);
+        float bn = vnoise(vec2((az - az0)/max(hw, 1e-4)*6.0 + h2*13.0, el*95.0 + h3*7.0));
+        float bn2 = vnoise(vec2((az - az0)/max(hw, 1e-4)*15.0 + h1*9.0, el*230.0));
+        float edgeN = 0.74 + 0.34*bn + 0.18*bn2;
+        float hwT = hw*prof*tiers*edgeN;
+        float cov = 1.0 - smoothstep(hwT*0.88, hwT, abs(az - az0));
+        if (cov > treeCov){
+          vec3 tc = mix(fogCol, vec3(0.0034, 0.0076, 0.0195), 0.72);
+          float side = clamp(-(az - az0)/max(hwT, 1e-4), 0.0, 1.0);
+          tc += vec3(0.020, 0.036, 0.076)*side*0.50*(1.0 - 0.5*t);
+          tc += vec3(0.023, 0.039, 0.079)*smoothstep(0.55, 1.0, t)*0.30*(0.5 + 0.5*vnoise(vec2(el*300.0, az0*60.0)));
+          float dust = smoothstep(0.52, 0.92, vnoise(vec2((az - az0)/max(hw, 1e-4)*9.0 + h1*5.0, el*45.0 + h2*7.0)))*smoothstep(0.22, 0.85, t);
+          tc += vec3(0.027, 0.046, 0.090)*dust*0.50;
+          // moonlit snow resting on the upper boughs (broken, branch-level)
+          float snowCap = smoothstep(0.56, 0.90, vnoise(vec2((az - az0)/max(hw, 1e-4)*8.0 + h3*5.0, el*60.0 + h1*9.0)))*smoothstep(0.28, 0.88, t);
+          tc = mix(tc, vec3(0.064, 0.108, 0.235), snowCap*0.66);
+          tc = mix(tc, fogCol, fog*0.85);
+          // base sits softly into the snow drift behind it
+          tc = mix(tc, c, smoothstep(0.05, 0.0, t)*0.70);
+          treeCov = cov; treeCol = tc;
+        }
+        // soft snow drift heaped around the base
+        float mx = (az - az0)/max(hw*1.25, 1e-4);
+        float my = (elB - el)/0.018;
+        if (my > 0.0 && my < 1.0 && abs(mx) < 1.0){
+          float md = 1.0 - smoothstep(0.35, 1.0, length(vec2(mx, my)));
+          if (md > moundCov){
+            moundCov = md;
+            moundCol = mix(fogCol, vec3(0.80, 0.86, 0.98)*vec3(0.039, 0.066, 0.160), 0.90);
+          }
+        }
+      }
+    }
+    if (treeCov > 0.002) c = mix(c, treeCol, treeCov*0.95);
+    if (moundCov > 0.002) c = mix(c, moundCol, moundCov*0.45);
+  }
+
+  // ---- distant warm lights: tiny, dim, irregular (they are defocused into soft smudges by the lens)
+  vec3 l1 = normalize(vec3(-0.156, 0.0115, -0.988));
+  vec3 l2 = normalize(vec3(-0.183, 0.0098, -0.983));
+  vec3 l3 = normalize(vec3(0.062, 0.030, -0.998));
+  vec3 l4 = normalize(vec3(0.104, 0.0245, -0.994));
+  float d1 = acos(clamp(dot(rd, l1), -1.0, 1.0));
+  float d2 = acos(clamp(dot(rd, l2), -1.0, 1.0));
+  float d3 = acos(clamp(dot(rd, l3), -1.0, 1.0));
+  float d4 = acos(clamp(dot(rd, l4), -1.0, 1.0));
+  c += vec3(1.0, 0.58, 0.24) * (exp(-d1*d1/(0.0040*0.0040))*0.44 + exp(-d1*38.0)*0.012);
+  c += vec3(1.0, 0.52, 0.20) * (exp(-d2*d2/(0.0032*0.0032))*0.24);
+  c += vec3(1.0, 0.64, 0.30) * (exp(-d3*d3/(0.0050*0.0050))*0.38 + exp(-d3*28.0)*0.016);
+  c += vec3(1.0, 0.56, 0.24) * (exp(-d4*d4/(0.0030*0.0030))*0.18);
+  return c;
+}
+
+// defocused view of the outdoors: the glass is the focal plane, the night world is 10 m+ behind it
+vec3 shadeOutsideBlur(vec3 ro, vec3 rd, float rad){
+  vec3 rt = normalize(cross(rd, vec3(0.0, 1.0, 0.0)) + vec3(1e-4, 0.0, 0.0));
+  vec3 up = cross(rt, rd);
+  vec3 acc = shadeOutside(ro, rd)*1.4;
+  float wsum = 1.4;
+  float seed = hash12(gl_FragCoord.xy*0.37 + 5.0)*TAU;
+  for (int i = 0; i < 12; i++){
+    float fi = float(i);
+    float rr = rad*sqrt((fi + 0.5)/12.0);
+    float a = fi*2.39996 + seed;
+    vec3 d = normalize(rd + rt*(cos(a)*rr) + up*(sin(a)*rr));
+    float w = (i < 4) ? 1.3 : 1.0;
+    acc += shadeOutside(ro, d)*w; wsum += w;
+  }
+  return acc/wsum;
+}
+
+  // ---------------- snowfall (through the glass) ----------------
+// Soft, motion-stretched flake layer. coverFrac: only this fraction of cells holds a flake
+// (sparse & uneven instead of a uniform dot field); stretch elongates along the wind direction.
+vec3 snowLayer(vec2 gp, float cpm, float seed, float radLo, float radHi, float alphaMul, float soft, float coverFrac, float stretch, float tilt){
+  vec2 u = gp*cpm + vec2(seed*17.3, seed*9.1);
+  vec2 ci = floor(u); vec2 cf = fract(u);
+  float ct = cos(tilt), st = sin(tilt);
+  float acc = 0.0;
+  for (int j = -1; j <= 1; j++){
+    for (int i = -1; i <= 1; i++){
+      vec2 c = ci + vec2(float(i), float(j));
+      float hc = hash12(c*2.71 + seed*1.37);
+      if (hc > coverFrac) continue;
+      vec2 h = hash22(c + seed*3.13);
+      float hh = hash12(c*1.7 + seed);
+      float hb = hash12(c*4.9 + seed*2.3);
+      float cyc = 1.0 + floor(hb*2.0 + hh*0.6);        // 1..2 integer laps per 5 s (seamless loop)
+      float fy = fract(h.y - (uTime/5.0)*cyc);
+      float sway = 0.22*sin(TAU*(uTime/5.0)*(1.0 + floor(hh*3.0)) + h.x*TAU)*(0.4 + hb);
+      vec2 d = (vec2(float(i), float(j)) + vec2(h.x + sway, fy)) - cf;
+      // rotate into the fall direction and stretch along it -> wind-blown motion blur
+      vec2 dr = vec2(d.x*ct + d.y*st, -d.x*st + d.y*ct);
+      dr.y /= (1.0 + stretch*(0.4 + 0.8*hb));
+      float rad = mix(radLo, radHi, hh*hh*hh);          // strongly skewed small, wide size spread
+      float dist = length(dr);
+      // per-flake focus: some flakes crisp, some feathered (shutter / depth variety)
+      float sg = min(soft*(0.50 + 0.85*hb), 0.94);
+      float m = 1.0 - smoothstep(rad*sg, rad, dist);
+      float b = 0.20 + 0.80*pow(hash12(c*3.3 + seed*1.9), 1.6);
+      acc = max(acc, m*b);
+    }
+  }
+  return vec3(acc*alphaMul);
+}
+vec3 snowAccum(vec2 gp){
+  vec3 cool = vec3(0.62, 0.76, 1.00);
+  vec3 warm = vec3(1.0, 0.80, 0.58);
+  vec2 dc = (gp - vec2(CANDLE_P.x + 0.06, -0.78))*vec2(1.0, 1.7);
+  float wk = 0.44*exp(-dot(dc, dc)*0.75);
+  vec3 tc = mix(cool, warm, clamp(wk, 0.0, 0.68));
+  vec3 s = vec3(0.0);
+  // near: larger flakes smeared diagonally by their fall (shutter 1/60 s), some in focus, some feathered
+  s += snowLayer(gp, 2.4, 1.3, 0.040, 0.095, 0.28, 0.46, 0.22, 2.60, -0.21)*tc*1.25;
+  s += snowLayer(gp, 4.0, 2.7, 0.024, 0.060, 0.42, 0.42, 0.26, 1.70, -0.18)*tc*1.40;
+  // mid distance
+  s += snowLayer(gp, 8.0, 4.1, 0.014, 0.036, 0.58, 0.40, 0.26, 0.85, -0.15)*tc*1.45;
+  // far: small, sparse, uneven in size & brightness
+  s += snowLayer(gp, 13.0, 5.9, 0.009, 0.024, 0.42, 0.55, 0.22, 0.40, -0.13)*tc*1.40;
+  s += snowLayer(gp, 23.0, 7.3, 0.008, 0.018, 0.28, 0.70, 0.15, 0.14, -0.10)*tc*1.30;
+  s += snowLayer(gp, 40.0, 8.8, 0.008, 0.018, 0.14, 0.80, 0.10, 0.00, 0.00)*tc*1.10;
+  return s;
+}
+
+// ---------------- reflection (glass mirror) ----------------
+// What the pane really mirrors: the fir (branches, dark gaps, ornaments) and its bulbs as
+// small dim glints sitting inside that silhouette - never free-floating bright discs.
+vec3 shadeRefl(vec3 ro, vec3 rd){
+  float t = 0.02;
+  bool hit = false;
+  float tHit = 5.0;
+  for (int i = 0; i < 34; i++){
+    vec3 p = ro + rd*t;
+    float d = sdTree(p);
+    if (d < 0.003){ hit = true; tHit = t; break; }
+    t += max(d*0.55, 0.01);
+    if (t > 5.0) break;
+  }
+  vec3 c;
+  if (hit){
+    vec3 p = ro + rd*tHit;
+    vec3 n = calcNormalTree(p);
+    c = shadeTree(p, n, -rd)*1.55;
+  } else {
+    c = vec3(0.007, 0.006, 0.006)*(0.7 + 0.3*clamp(rd.y, -1.0, 1.0));
+    c += vec3(0.045, 0.022, 0.010)*max(dot(rd, normalize(vec3(-0.2, -0.1, 1.0))), 0.0);
+    c *= 0.6;
+  }
+  // reflected bulbs: a tiny amber glint with a faint halo, softly hidden by branches in front
+  for (int i = 0; i < NB; i++){
+    vec3 lp, lc; float lr;
+    bulbEmit(i, uTime, lp, lc, lr);
+    vec3 dv = lp - ro;
+    float tb = dot(dv, rd);
+    if (tb < 0.5) continue;
+    vec3 perp = dv - rd*tb;
+    float d2 = dot(perp, perp);
+    float sig = lr*1.45;
+    if (d2 > sig*sig*90.0) continue;
+    float vis = smoothstep(tb - 0.085, tb - 0.012, tHit);
+    float g = exp(-d2/(sig*sig));
+    float dd = sqrt(d2);
+    float haze = exp(-dd/(sig*3.8))*0.085 + exp(-dd/(sig*10.0))*0.020;
+    c += lc * ((g*1.55 + haze*2.2)*vis);
+  }
+  return c;
+}
+
+// ---------------- glass ----------------
+vec3 shadeGlass(vec3 p, vec3 ro, vec3 rd, out float Fout, out float depthOut){
+  vec2 lp = p.xy - vec2(WIN_CX, WIN_CY);
+  float inX = WIN_HX - LINING, inY = WIN_HY - LINING;
+  float ex = (lp.x < 0.0) ? min(lp.x + inX, -PXM - lp.x) : min(lp.x - PXM, inX - lp.x);
+  float ey = (lp.y < MUNTIN_Y) ? min(lp.y + inY, MUNTIN_Y - PYM - lp.y) : min(lp.y - (MUNTIN_Y + PYM), inY - lp.y);
+  float dEdge = min(ex, ey);
+  float dBottom = lp.y + inY;
+
+  vec2 rip = vec2(fbm2(p.xy*7.0 + 1.0) - 0.5, fbm2(p.xy*7.0 + 9.0) - 0.5)*0.0042;
+  // aged glass: fine waviness on top of the slow bend
+  rip += vec2(fbm2(p.xy*21.0 + 2.0) - 0.5, fbm2(p.xy*21.0 + 6.0) - 0.5)*0.0020;
+  rip += vec2(vnoise(p.xy*58.0 + 3.0) - 0.5, vnoise(p.xy*58.0 + 8.0) - 0.5)*0.0009;
+  float bottomW = 1.0 - smoothstep(0.0, 0.45, dBottom);
+  vec3 rdt = normalize(rd + vec3(rip.x, rip.y, 0.0)*(0.7 + 1.6*bottomW));
+
+  vec3 trans = shadeOutsideBlur(p + vec3(0.0, 0.0, 0.02), rdt, 0.00060);
+
+  float tSnow;
+  vec3 so = p + vec3(0.0, 0.0, -0.01);
+  if (traceSnowLedge(so, rdt, tSnow)){
+    vec3 ps = so + rdt*tSnow;
+    vec2 e = vec2(0.005, 0.0);
+    vec3 ns = normalize(vec3(sdSnowLedge(ps + e.xyy) - sdSnowLedge(ps - e.xyy),
+                             sdSnowLedge(ps + e.yxy) - sdSnowLedge(ps - e.yxy),
+                             sdSnowLedge(ps + e.yyx) - sdSnowLedge(ps - e.yyx)));
+    trans = shadeLedgeSnow(ps, ns);
+  }
+
+  trans += snowAccum(p.xy)*uSnowK;
+
+  // dust film, smudges and stray specks on the old pane
+  float smudge = smoothstep(0.42, 0.80, fbm2(p.xy*vec2(3.4, 2.9) + 8.0));
+  float haze = fbm2(p.xy*vec2(26.0, 31.0) + 3.0);
+  trans *= 1.0 - 0.13*smudge - 0.05*(haze - 0.5);
+  float mote = step(0.9972, hash12(floor(p.xy*vec2(700.0, 700.0)) + 17.0));
+  trans += vec3(0.55, 0.62, 0.72)*mote*(0.03 + 0.16*max(dot(trans, vec3(0.30, 0.50, 0.20)), 0.0));
+
+  // asymmetric condensation & thin ice: mostly along the bottom edge and the outer bottom
+  // corners of each pane; top / inner edges / centre stay clear, dark night glass.
+  float paneId = (lp.x < 0.0 ? 1.0 : 0.0) + (lp.y < MUNTIN_Y ? 2.0 : 0.0);
+  vec2 pid = vec2(paneId*3.71 + 1.3, paneId*1.93 + 4.1);
+  float exOut = (lp.x < 0.0) ? (lp.x + inX) : (inX - lp.x);      // outer vertical edge of this pane
+  float eyTop = inY - lp.y;
+  float fnoise = fbm2(p.xy*8.0 + pid + 3.0);
+  float fnoise2 = fbm2(p.xy*21.0 + pid + 11.0);
+  float crystal = fbm2(p.xy*66.0 + pid + 11.0);
+  float cr2 = fbm2(p.xy*17.0 + pid + 5.0);
+  vec2 fwp = vec2(fbm2(p.xy*9.0 + pid + 2.0), fbm2(p.xy*9.0 + pid + 7.0)) - 0.5;
+  // needle-shaped frost: stretched vertically (crystals grow upward from the cold bottom edge)
+  vec2 fa = vec2(p.x*92.0, p.y*34.0) + fwp*14.0 + pid;
+  vec2 fb = vec2(p.x*178.0, p.y*66.0) + fwp*22.0 + pid*1.7;
+  float ridgeA = 1.0 - abs(2.0*vnoise(fa + 3.0) - 1.0);
+  float ridgeB = 1.0 - abs(2.0*vnoise(fb + 9.0) - 1.0);
+  float fern = pow(ridgeA, 3.0)*0.60 + pow(ridgeB, 4.0)*0.40;
+  float clump = smoothstep(0.46, 0.72, cr2 + 0.30*fnoise2 - 0.15);   // broken clumps, clear glass between
+  // bottom condensation band (uneven thickness) and the frozen crust right along the bottom edge
+  float bandH = (0.022 + 0.15*fnoise*fnoise + 0.05*fnoise2) * (0.55 + 0.65*hash11(paneId*7.7 + 2.0));
+  float botK = 1.0 - smoothstep(0.0, bandH, dBottom + 0.02*(cr2 - 0.5));
+  float crust = 1.0 - smoothstep(0.0, 0.020*(0.5 + fnoise2), dBottom + 0.008*(fnoise - 0.5));
+  // irregular frosted patch in the outer bottom corner
+  float cornerR = length(vec2(exOut/0.26, dBottom/0.30));
+  float cornerK = 1.0 - smoothstep(0.20, 0.95, cornerR + 0.55*(cr2 - 0.45) + 0.35*(crystal - 0.45));
+  // a faint hint of hoarfrost in the outer top corner
+  float cornerT = (1.0 - smoothstep(0.10, 0.55, length(vec2(exOut/0.16, eyTop/0.11)) + 0.35*(crystal - 0.45)))*0.35;
+  float zone = clamp(botK*(0.35 + 0.65*(1.0 - smoothstep(0.0, 2.2, dBottom/max(bandH, 1e-3)))) + cornerK*0.9 + cornerT*0.6 + crust, 0.0, 1.0);
+  float needles = zone * clump * min(1.0, fern*3.4);
+  float ice = clamp(needles*1.5 + crust*0.6, 0.0, 1.0);
+  // warm candle heat keeps the glass right above/around the flame a little clearer (condensation thins out)
+  vec2 hd = p.xy - vec2(CANDLE_P.x + 0.02, CANDLE_P.y + 0.06);
+  float heatK = 1.0 - 0.55*exp(-dot(hd, hd)/0.050);
+  float mist = clamp((botK*(0.50 + 0.50*fnoise2) + cornerK*(0.45 + 0.35*fnoise2))*heatK, 0.0, 1.0);
+  float frost = clamp(max(ice*heatK, mist*0.62), 0.0, 1.0)*uFrostK;
+
+  // transparent condensation: a faint veil over still-visible glass, not white paint
+  float lumT = dot(trans, vec3(0.30, 0.50, 0.20));
+  vec3 frostCol = mix(trans, vec3(0.60, 0.68, 0.84)*(lumT*1.05 + 0.012), 0.46);
+  vec3 col = mix(trans, frostCol, frost*(0.50 + 0.25*ice));
+  // crystal facets catch room / moon light as thin bright glints
+  col += vec3(0.58, 0.68, 0.90) * needles * (0.12 + 0.16*lumT) * uFrostK;
+  col += vec3(0.74, 0.84, 1.00) * pow(ridgeB, 5.0) * needles * 0.11 * uFrostK;
+  // condensation as actual water beads (dense micro-droplets with lens refractions and crisp glints),
+  // warm near the candle flame, cool blue away from it
+  {
+    float dropZone = clamp(botK*(0.30 + 0.70*mist) + cornerK*0.90, 0.0, 1.0)*heatK*uFrostK;
+    vec2 dg = p.xy*vec2(330.0, 372.0) + pid*7.3;
+    vec2 dc = floor(dg); vec2 df = fract(dg) - 0.5;
+    float dch = hash12(dc*1.71 + pid);
+    vec2 dh = hash22(dc*2.13 + 5.0) - 0.5;
+    float dr = 0.10 + 0.26*dch*dch*dch;
+    vec2 dp = df - dh*0.42;
+    float dl = length(dp);
+    float bead = (1.0 - smoothstep(dr*0.80, dr, dl))*step(dch, dropZone*0.92);
+    float warmD = smoothstep(-0.95, -0.50, p.x);
+    vec3 beadCol = mix(vec3(0.70, 0.82, 1.0), vec3(1.0, 0.72, 0.40), warmD);
+    float rimK = smoothstep(dr*0.45, dr*0.95, dl)*bead;
+    vec2 gp2 = dp - vec2(-0.28, 0.32)*dr;
+    float glK = exp(-dot(gp2, gp2)/max(dr*dr*0.030, 1e-6))*bead;
+    col = mix(col, col*0.72 + beadCol*(0.030 + 0.34*lumT), bead*0.72);
+    col += beadCol*(glK*1.25*(0.35 + 0.65*lumT) + rimK*0.085);
+  }
+  // a handful of larger beads in the wettest corners
+  {
+    float dropZone = clamp(cornerK*0.95 + botK*0.55*mist, 0.0, 1.0)*heatK*uFrostK;
+    vec2 dg = p.xy*vec2(118.0, 142.0) + pid*3.1;
+    vec2 dc = floor(dg); vec2 df = fract(dg) - 0.5;
+    float dch = hash12(dc*1.31 + pid*2.7);
+    vec2 dh = hash22(dc*1.93 + 9.0) - 0.5;
+    float dr = 0.14 + 0.22*dch*dch;
+    vec2 dp = df - dh*0.36;
+    float dl = length(dp);
+    float bead = (1.0 - smoothstep(dr*0.84, dr, dl))*step(dch, dropZone*0.50);
+    float warmD = smoothstep(-0.95, -0.50, p.x);
+    vec3 beadCol = mix(vec3(0.72, 0.84, 1.0), vec3(1.0, 0.74, 0.42), warmD);
+    float rimK = smoothstep(dr*0.55, dr*0.96, dl)*bead;
+    vec2 gp2 = dp - vec2(-0.26, 0.30)*dr;
+    float glK = exp(-dot(gp2, gp2)/max(dr*dr*0.022, 1e-6))*bead;
+    float lensK = exp(-dl*dl/max(dr*dr*0.42, 1e-5))*bead;
+    col = mix(col, col*0.62 + beadCol*(0.040 + 0.42*lumT)*lensK + beadCol*0.06*rimK, bead*0.80);
+    col += beadCol*(glK*1.5*(0.40 + 0.60*lumT) + rimK*0.10);
+  }
+
+  // faint scratch glints on the glass, only where a bright source (bulb / moon) sits behind it
+  float sA = vnoise(vec2(dot(p.xy, vec2(0.97, 0.24))*3.0, dot(p.xy, vec2(-0.24, 0.97))*190.0));
+  float sB = vnoise(vec2(dot(p.xy, vec2(0.70, -0.71))*4.0 + 5.0, dot(p.xy, vec2(0.71, 0.70))*245.0));
+  float scr = max(smoothstep(0.950, 0.994, sA), smoothstep(0.960, 0.996, sB)*0.75);
+  scr *= (1.0 - frost);
+  col += vec3(0.80, 0.88, 1.0)*scr*(0.008 + 0.26*smoothstep(0.03, 0.42, lumT))*0.24;
+
+  float cosI = clamp(-rd.z, 0.0, 1.0);
+  float F = 0.055 + 0.945*pow(1.0 - cosI, 5.0);
+  F = F*(1.0 + 0.4*frost)*mix(1.0, 0.4, frost);
+  vec3 rdir = reflect(rd, vec3(0.0, 0.0, 1.0));
+  rdir.xy += rip*0.5;
+  rdir = normalize(rdir);
+  vec3 refl = shadeRefl(p + vec3(0.0, 0.0, 0.015), rdir);
+  col = col*(1.0 - F) + refl*F*1.35;
+  // double glazing: a fainter, slightly displaced ghost reflection off the inner pane
+  {
+    vec3 p2 = p + vec3(0.0, 0.0, -0.012);
+    vec3 rd2 = normalize(rd + vec3(rip.x*0.25 + 0.0036, rip.y*0.25 - 0.0027, 0.0));
+    vec3 rdir2 = reflect(rd2, vec3(0.0, 0.0, 1.0));
+    vec3 refl2 = shadeRefl(p2 + vec3(0.0, 0.0, 0.015), normalize(rdir2));
+    col += refl2*F*0.55;
+  }
+  Fout = F;
+  depthOut = (GLASS_Z - ro.z)/rd.z;
+  gDbg = vec3(frost, clamp(dEdge, 0.0, 1.0), clamp(ice, 0.0, 1.0));
+  return col;
+}
+
+void main(){
+  vec2 p2 = (gl_FragCoord.xy / uRes)*2.0 - 1.0;
+  vec3 rd = normalize(uCamFwd + p2.x*uTan.x*uCamRight + p2.y*uTan.y*uCamUp);
+  vec3 ro = uCamPos;
+
+  vec3 col = vec3(0.0);
+  float depth = 60.0;
+  float glassM = 0.0;
+  float glassF = 0.0;
+
+  float tHit; int id;
+  bool hit = traceInt(ro, rd, tHit, id);
+  if (hit){
+    vec3 p = ro + rd*tHit;
+    vec3 n = calcNormal(p);
+    vec3 v = -rd;
+    if (id == 6){
+      int bestK = -1; float bestT = tHit;
+      for (int i = 0; i < 11; i++){
+        vec3 op; float orad; int okind;
+        ornamentInfo(i, op, orad, okind);
+        vec3 oc = ro - op;
+        float b = dot(oc, rd);
+        float cc = dot(oc, oc) - orad*orad;
+        float disc = b*b - cc;
+        if (disc > 0.0){
+          float to = -b - sqrt(disc);
+          if (to > 0.01 && to < bestT - 0.002){ bestT = to; bestK = i; }
+        }
+      }
+      if (bestK >= 0){
+        vec3 op; float orad; int okind;
+        ornamentInfo(bestK, op, orad, okind);
+        vec3 po = ro + rd*bestT;
+        vec3 no = normalize(po - op);
+        col = shadeOrnament(po, no, rd, okind);
+        depth = bestT;
+      } else {
+        col = shadeTree(p, n, v); depth = tHit;
+      }
+    } else if (id == 0){ col = shadeWall(p, n, v); depth = tHit; }
+    else if (id == 1){ col = shadeWood(p, n, v); depth = tHit; }
+    else if (id == 2){ col = shadeCurtain(p, n, v); depth = tHit; }
+    else if (id == 3){ col = shadeMug(p, n, v); depth = tHit; }
+    else if (id == 4){ col = shadeCoffee(p, n, v); depth = tHit; }
+    else { col = shadeCandle(p, n, v); depth = tHit; }
+  } else {
+    float tG = (GLASS_Z - ro.z)/rd.z;
+    vec3 pg = ro + rd*tG;
+    vec2 lp = pg.xy - vec2(WIN_CX, WIN_CY);
+    bool inPane = abs(lp.x) < (WIN_HX - LINING) && abs(lp.y) < (WIN_HY - LINING);
+    if (inPane){
+      glassM = 1.0;
+      col = shadeGlass(pg, ro, rd, glassF, depth);
+    } else {
+      col = shadeOutside(ro, rd);
+      depth = tG;
+    }
+  }
+
+  oCol = vec4(col*uOutScale, 1.0);
+  oInfo = vec4(depth/64.0, glassM, glassF, glassM > 0.5 ? clamp(gDbg.x, 0.0, 1.0) : 0.0);
+  if (uDebug > 0.5 && uDebug < 1.5){ oCol = vec4(gDbg, 1.0); }
+}
+`;
+
+const DOWN = `
+uniform sampler2D uTex;
+uniform vec2 uTexel;
+uniform vec2 uOutRes;
+uniform float uPrefilter;
+uniform float uInvScale;
+uniform float uThresh;
+out vec4 oCol;
+vec3 T(vec2 uv, vec2 o){ return texture(uTex, uv + o*uTexel).rgb*uInvScale; }
+void main(){
+  vec2 uv = gl_FragCoord.xy/uOutRes;
+  vec3 a = T(uv, vec2(-2,-2)); vec3 b = T(uv, vec2(0,-2)); vec3 c = T(uv, vec2(2,-2));
+  vec3 d = T(uv, vec2(-2,0));  vec3 e = T(uv, vec2(0,0));  vec3 f = T(uv, vec2(2,0));
+  vec3 g = T(uv, vec2(-2,2));  vec3 h = T(uv, vec2(0,2));  vec3 i = T(uv, vec2(2,2));
+  vec3 j = T(uv, vec2(-1,-1)); vec3 k = T(uv, vec2(1,-1)); vec3 l = T(uv, vec2(-1,1)); vec3 m = T(uv, vec2(1,1));
+  vec3 col = e*0.125 + (a + c + g + i)*0.03125 + (b + d + f + h)*0.0625 + (j + k + l + m)*0.125;
+  if (uPrefilter > 0.5){
+    float br = max(col.r, max(col.g, col.b));
+    float knee = 0.50;
+    float soft = clamp(br - uThresh + knee, 0.0, 2.0*knee);
+    soft = soft*soft/(4.0*knee + 1e-4);
+    float contrib = max(soft, br - uThresh)/max(br, 1e-4);
+    col *= contrib;
+  }
+  oCol = vec4(col, 1.0);
+}`;
+
+const UP = `
+uniform sampler2D uLow;
+uniform sampler2D uHigh;
+uniform vec2 uLowTexel;
+uniform vec2 uOutRes;
+uniform float uInvScale;
+out vec4 oCol;
+vec3 L(vec2 uv, vec2 o){ return texture(uLow, uv + o*uLowTexel).rgb; }
+void main(){
+  vec2 uv = gl_FragCoord.xy/uOutRes;
+  vec3 s = L(uv, vec2(-1,-1)) + L(uv, vec2(1,-1)) + L(uv, vec2(-1,1)) + L(uv, vec2(1,1));
+  s += 2.0*(L(uv, vec2(0,-1)) + L(uv, vec2(-1,0)) + L(uv, vec2(1,0)) + L(uv, vec2(0,1)));
+  s += 4.0*L(uv, vec2(0,0));
+  s *= 0.0625;
+  vec3 hi = texture(uHigh, uv).rgb*uInvScale;
+  oCol = vec4(s + hi, 1.0);
+}`;
+
+const DOF = `
+uniform sampler2D uScene;
+uniform sampler2D uInfo;
+uniform vec2  uRes;
+uniform float uFocus;
+uniform float uAperturePx;
+uniform float uMaxR;
+uniform float uInvScale;
+out vec4 oCol;
+float cocAt(float z){ return clamp(uAperturePx*abs(z - uFocus)/max(z, 0.05), 0.0, uMaxR); }
+void main(){
+  vec2 uv = gl_FragCoord.xy/uRes;
+  vec2 texel = 1.0/uRes;
+  float z0 = texture(uInfo, uv).r*64.0;
+  float c0 = cocAt(z0);
+  // neighbourhood: can a nearer, blurrier object spill over this pixel?
+  float cmax = c0;
+  for (int k = 0; k < 10; k++){
+    float a = float(k)*0.6283185 + 0.35;
+    vec2 o = vec2(cos(a), sin(a))*uMaxR*0.80;
+    float zk = texture(uInfo, uv + o*texel).r*64.0;
+    if (zk < z0 - 0.05) cmax = max(cmax, cocAt(zk));
+  }
+  float R = cmax;
+  vec3 col = texture(uScene, uv).rgb*uInvScale;
+  if (R < 0.75){ oCol = vec4(col, 1.0); return; }
+  float rot = hash12(gl_FragCoord.xy*0.71 + 2.0)*6.2831853;
+  float fgSum = 0.0; vec3 fgCol = vec3(0.0);
+  const int N = 20;
+  for (int i = 0; i < N; i++){
+    float fi = float(i);
+    float rr = sqrt((fi + 0.5)/float(N))*R;
+    float a = fi*2.3999632 + rot;
+    vec2 off = vec2(cos(a), sin(a))*rr*texel;
+    float zt = texture(uInfo, uv + off).r*64.0;
+    float ct = cocAt(zt);
+    float cover = smoothstep(rr - 0.6, rr + 0.6, ct);
+    cover *= (zt < z0 + 0.06) ? 1.0 : 0.0;   // a sample behind this pixel never smears forward over it
+    vec3 tc = texture(uScene, uv + off).rgb*uInvScale;
+    fgSum += cover; fgCol += tc*cover;
+  }
+  float fg = fgSum/float(N);
+  vec3 avg = fg > 1e-3 ? fgCol/fgSum : col;
+  oCol = vec4(mix(col, avg, fg), 1.0);
+}`;
+
+const COMPOSITE = `
+uniform sampler2D uScene;
+uniform sampler2D uInfo;
+uniform sampler2D uBloom;
+uniform sampler2D uBloomWide;
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCamPos;
+uniform vec3  uCamRight;
+uniform vec3  uCamUp;
+uniform vec3  uCamFwd;
+uniform vec2  uTan;
+uniform float uFocus;
+uniform float uApertureK;
+uniform float uExposure;
+uniform float uBloomStrength;
+uniform float uInvScale;
+uniform float uDebug;
+out vec4 oCol;
+
+vec3 projectPt(vec3 wp, out float zc){
+  vec3 d = wp - uCamPos;
+  zc = dot(d, uCamFwd);
+  if (zc < 0.05) return vec3(3.0, 3.0, zc);
+  return vec3(dot(d, uCamRight)/(zc*uTan.x), dot(d, uCamUp)/(zc*uTan.y), zc);
+}
+float hexNorm(vec2 d){
+  d = abs(d);
+  return max(abs(d.y), abs(d.x)*0.8660254 + abs(d.y)*0.5);
+}
+
+vec3 bulbDiscs(vec2 sc, float pixT, vec4 info, float ph){
+  vec3 add = vec3(0.0);
+  float pxPerRad = 0.5*uRes.y/uTan.y;
+  vec2 hp = 0.5*uRes;
+  bool isGlass = info.g > 0.5;
+  float Fg = info.b;
+  float frs = info.a;          // frost mask on the pane (0 = clear glass, 1 = frosted)
+  for (int i = 0; i < NB; i++){
+    vec3 lp, lc; float lr;
+    bulbEmit(i, uTime, lp, lc, lr);
+    float zc; vec3 pr = projectPt(lp, zc);
+    if (zc < 0.1) continue;
+    vec2 dpx = (sc.xy - pr.xy) * hp;
+    float coc = abs(zc - uFocus)/zc;
+    float rpx = (lr/zc + uApertureK*coc)*pxPerRad;
+    rpx = max(rpx, 1.5);
+    float q = mix(length(dpx), hexNorm(dpx)*1.09, 0.10)/rpx;
+    if (q > 5.0) continue;
+    float occl = smoothstep(-0.22, 0.08, pixT - zc);
+    // photographic lens bokeh: tiny hot filament core -> smooth amber globe -> soft golden halo
+    vec3 hue = lc/max(lc.r, 1e-4);
+    float disc = 1.0 - smoothstep(0.70, 1.05, q);
+    float rimv = smoothstep(0.35, 0.95, q);
+    float core = exp(-q*q*16.0);
+    float body = exp(-q*q*2.6)*0.55 + 0.42;
+    float halo = exp(-q*1.45)*0.30 + exp(-q*0.72)*0.085 + exp(-q*0.34)*0.022;
+    float energy = 1.0/(1.0 + 0.62*coc);
+    vec3 discHue = pow(hue, vec3(2.0));
+    vec3 coreCol = mix(hue, vec3(1.0, 0.92, 0.76), 0.62)*3.4;
+    vec3 discCol = discHue*(1.25 + 0.55*rimv);
+    vec3 haloCol = mix(discHue, vec3(1.0, 0.40, 0.08), 0.5)*3.2;
+    vec3 contrib = coreCol*(core*1.0) + discCol*(disc*body) + haloCol*(halo*1.0);
+    contrib *= energy;
+    add += contrib*occl;
+  }
+  // candle flame glow (+ a faint, softened mirror on the pane)
+  {
+    float fl = 0.86 + 0.10*sin(ph*3.0) + 0.06*sin(ph*7.0 + 1.3);
+    vec3 flp = CANDLE_P + vec3(0.0, 0.080, 0.0);
+    for (int m = 0; m < 2; m++){
+      if (m == 1 && (!isGlass || frs > 0.55)) continue;
+      vec3 wp = (m == 0) ? flp : vec3(flp.x, flp.y, 2.0*GLASS_Z - flp.z);
+      float zc; vec3 pr = projectPt(wp, zc);
+      vec2 dpx = (sc.xy - pr.xy)*hp;
+      vec2 dd = vec2(dpx.x, dpx.y*0.72);
+      float rpx = (0.010/zc + uApertureK*abs(zc - uFocus)/zc)*pxPerRad;
+      rpx = max(rpx, 2.5);
+      float q = length(dd)/rpx;
+      if (m == 1) q = length(dd)/(rpx*2.6);
+      if (q > 4.5) continue;
+      if (m == 0 && pixT < zc - 0.08) continue;
+      float glow = exp(-q*q*2.2)*1.1 + exp(-q*1.15)*0.20 + exp(-q*0.42)*0.040;
+      vec3 fc = vec3(1.0, 0.46, 0.12)*(glow*fl*1.9);
+      fc += vec3(1.0, 0.82, 0.48)*exp(-q*q*8.0)*0.85*fl;
+      fc += vec3(1.0, 0.95, 0.80)*exp(-q*q*30.0)*1.1*fl;
+      if (m == 0) add += fc;
+      else add += fc*(Fg*0.28 + 0.006)*(1.0 - 0.7*frs);
+    }
+  }
+  return add;
+}
+
+vec3 steamPass(vec2 sc, float pixT){
+  float zc; vec3 pr = projectPt(MUG_P + vec3(0.0, MUG_RIM_Y + 0.012, 0.0), zc);
+  if (pixT < zc - 0.06) return vec3(0.0);
+  float pxPerRad = 0.5*uRes.y/uTan.y;
+  vec2 dpx = (sc.xy - pr.xy)*0.5*uRes;
+  float Hpx = 0.50/zc*pxPerRad;
+  float dy = dpx.y;                       // +y is up on screen: steam rises from the mug rim
+  if (dy < -0.03*Hpx || dy > 1.14*Hpx) return vec3(0.0);
+  float hh = dy/Hpx;                       // 0 at mug rim -> 1 at top of plume
+  float radPx = pxPerRad/zc;
+  float s = fract(uTime/5.0);
+  float w = 0.5 - 0.5*cos(PI*s);
+  vec3 acc = vec3(0.0);
+  for (int k = 0; k < 2; k++){
+    float fk = float(k);
+    float amp = (k == 0) ? 1.0 : 0.52;
+    // S-shaped rising plume: straight over the rim, swaying gently as it climbs (5 s loop)
+    float a1 = hh*4.1 - TAU*s + 0.35 + fk*1.9;
+    float a2 = hh*8.8 - TAU*s*2.0 + 1.1 + fk*0.8;
+    float sway = (0.034*sin(a1)*hh*hh + 0.009*sin(a2)*hh + 0.010*hh)*amp;
+    float u = (dpx.x - sway*radPx)/((0.036 + 0.170*hh)*radPx);
+    float vv = hh*(2.6 + 0.55*fk);
+    float n1 = fbm2(vec2(u*(1.05 + 0.22*fk) + 0.45*sin(vv*2.0 + 0.6 + fk*2.0), vv - s*1.35 + 1.7 + fk*2.3));
+    float n2 = fbm2(vec2(u*(1.05 + 0.22*fk) + 0.45*sin(vv*2.0 + 0.6 + fk*2.0), vv - s*1.35 + 1.7 + fk*2.3 + 1.35));
+    float n = mix(n1, n2, w);
+    float body = smoothstep(0.40, 0.78, n)*exp(-u*u*1.7)
+               * smoothstep(-0.04, 0.10, hh)*(1.0 - smoothstep(0.40, 1.02, hh))
+               * mix(1.0, 0.68, smoothstep(0.10, 0.90, hh));
+    acc += mix(vec3(1.0, 0.84, 0.68), vec3(0.82, 0.87, 0.98), smoothstep(0.12, 0.72, hh))*(body*0.35*amp);
+  }
+  return acc;
+}
+
+// thin candle flame: teardrop with a blue base, hot yellow-white body and orange tip (5 s loop)
+vec3 candleFlamePass(vec2 sc, float pixT){
+  float zc; vec3 pr = projectPt(CANDLE_P + vec3(0.0, 0.084, 0.0), zc);
+  float pxPerRad = 0.5*uRes.y/uTan.y;
+  vec2 dpx = (sc.xy - pr.xy)*0.5*uRes;
+  float radPx = pxPerRad/zc;
+  float fl = 0.86 + 0.09*sin(TAU*uTime/5.0*3.0) + 0.05*sin(TAU*uTime/5.0*7.0 + 1.3);
+  float h = 0.050*fl*radPx;
+  float w = 0.0105*radPx;
+  if (abs(dpx.x) > w*4.0 + 0.004*radPx || dpx.y < -h*0.7 || dpx.y > h*1.5) return vec3(0.0);
+  float occl = smoothstep(-0.05, 0.04, pixT - zc);
+  if (occl <= 0.001) return vec3(0.0);
+  float ph = TAU*uTime/5.0;
+  float sway = (0.0032*sin(ph*2.0 + 0.7) + 0.0014*sin(ph*5.0 + 2.1))*radPx;
+  float ty = (dpx.y + h*0.5)/h;                 // 0 at flame base, 1 at tip
+  float t = clamp(ty, 0.0, 1.0);
+  float cx = sway*t*t;
+  float prof = sqrt(max(1.0 - t, 0.0))*smoothstep(0.0, 0.24, t);
+  float dx = (dpx.x - cx)/max(w*prof, 1e-3);
+  float flame = exp(-dx*dx*2.4)*smoothstep(-0.02, 0.10, ty)*(1.0 - smoothstep(0.86, 1.0, ty));
+  vec3 fc = mix(vec3(0.28, 0.55, 1.0), vec3(1.0, 0.93, 0.74), smoothstep(0.04, 0.30, t));
+  fc = mix(fc, vec3(1.0, 0.58, 0.16), smoothstep(0.45, 0.95, t));
+  vec3 col = fc*flame*(2.2 + 4.2*exp(-dx*dx*5.0))*fl;
+  col += vec3(0.32, 0.52, 1.0)*exp(-((dpx.x)/w)*((dpx.x)/w)*4.0)*smoothstep(0.20, 0.0, ty)*0.60*fl;
+  // soft warm corona around the flame
+  vec2 q = vec2(dpx.x/(1.6*w + 0.004*radPx), (dpx.y)/(0.95*h));
+  col += vec3(1.0, 0.56, 0.20)*exp(-dot(q, q)*1.4)*0.55*fl;
+  return col*occl;
+}
+vec3 ACESFitted(vec3 c){
+  const mat3 inM = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
+  const mat3 outM = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
+  c = inM*c;
+  vec3 a = c*(c + 0.0245786) - 0.000090537;
+  vec3 b = c*(0.983729*c + 0.4329510) + 0.238081;
+  c = a/b;
+  c = outM*c;
+  return clamp(c, 0.0, 1.0);
+}
+
+void main(){
+  vec2 uv = gl_FragCoord.xy/uRes;
+  vec2 cen = uv - 0.5;
+  float r2 = dot(cen, cen);
+  float ca = 0.0006*r2*4.0;
+  vec3 col;
+  col.r = texture(uScene, 0.5 + cen*(1.0 - ca)).r;
+  col.g = texture(uScene, uv).g;
+  col.b = texture(uScene, 0.5 + cen*(1.0 + ca)).b;
+  col *= uInvScale;
+  vec4 info = texture(uInfo, uv);
+  float pixT = info.r*64.0;
+  vec3 bloom = texture(uBloom, uv).rgb*uInvScale;
+  vec3 bloomWide = texture(uBloomWide, uv).rgb*uInvScale;
+  vec2 sc = uv*2.0 - 1.0;
+  float ph = TAU*uTime/5.0;
+  vec3 colScene = col;
+  col += bulbDiscs(sc, pixT, info, ph);
+  col += steamPass(sc, pixT);
+  col += candleFlamePass(sc, pixT);
+  col += bloom*uBloomStrength;
+  if (uDebug > 1.5 && uDebug < 2.5) col = colScene;
+  else if (uDebug > 2.5 && uDebug < 3.5) col = colScene + bloom*uBloomStrength;
+  // film halation: wide red-orange light scatter around hot highlights (bulbs, candle, glass reflections)
+  vec3 halSrc = bloom*uBloomStrength + bloomWide*uBloomStrength*1.1;
+  vec3 hal = halSrc/(1.0 + halSrc*1.2);
+  col += hal*vec3(1.0, 0.32, 0.10)*0.13;
+  col *= uExposure;
+  col = ACESFitted(col);
+  col = pow(clamp(col, 0.0, 1.0), vec3(1.0/2.2));
+  // gentle filmic S-curve in display space
+  col = col*col*(3.0 - 2.0*col)*0.46 + col*0.54;
+  float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  // Portra/CineStill colour: mids stay rich, highlights desaturate gently
+  col = mix(vec3(lum), col, 1.12 - 0.16*smoothstep(0.62, 1.0, lum));
+  // cool blue-teal shadows / warm golden highlights (split tone)
+  float shd = 1.0 - smoothstep(0.0, 0.38, lum);
+  col += vec3(-0.018, 0.004, 0.034)*shd;
+  float hlt = smoothstep(0.50, 1.0, lum);
+  col += vec3(0.022, 0.010, -0.010)*hlt;
+  // natural lens vignette (soft, never a black frame)
+  float vr = length(cen*vec2(1.10, 1.0));
+  float vig = 1.0 - smoothstep(0.26, 0.95, vr);
+  col *= mix(0.50, 1.0, vig);
+  // faint old-lens veiling glare toward the corners
+  col = mix(col, col*0.955 + hal*vec3(1.0, 0.56, 0.30)*0.022, smoothstep(0.34, 0.92, vr)*0.40);
+  // lifted film toe (CineStill 800T / Portra night shadows never crush to pure #000): deep navy-teal floor
+  vec3 toe = vec3(0.008, 0.011, 0.019);
+  col = toe + col*(1.0 - toe);
+  // 35 mm film grain: fine silver grain + clumped dye grain + faint chroma grain
+  float fr = mod(floor(uTime*24.0), 120.0);
+  vec2 gc = gl_FragCoord.xy;
+  float g1 = hash12(gc + fr*7.31) - 0.5;
+  float g2 = hash12(floor(gc*0.5) + fr*3.17 + 11.0) - 0.5;
+  float gr = g1*0.72 + g2*0.58;
+  float gk = 0.30 + 0.70*(1.0 - lum);
+  col += gr*0.040*gk;
+  vec3 cg = vec3(hash12(gc + fr*5.13 + 3.0), hash12(gc + fr*5.13 + 47.0), hash12(gc + fr*5.13 + 91.0)) - 0.5;
+  col += cg*0.012*gk;
+  col += (hash12(gc + 3.7) - 0.5)/255.0;
+  oCol = vec4(clamp(col, 0.0, 1.0), 1.0);
+}`;
+
+/* ------------------------------------------------------------------ GL */
+
+function compile(type, src, label){
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)){
+    const log = label + ' compile error:\n' + gl.getShaderInfoLog(sh);
+    console.error(log);
+    window.__shaderErrors.push(log);
+  }
+  return sh;
+}
+function makeProgram(vsSrc, fsBody, label){
+  const p = gl.createProgram();
+  const v = compile(gl.VERTEX_SHADER, VERT, label+':vs');
+  const f = compile(gl.FRAGMENT_SHADER, '#version 300 es\nprecision highp float;\n'+vsSrc+fsBody, label+':fs');
+  gl.attachShader(p, v); gl.attachShader(p, f);
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)){
+    const log = label + ' link error:\n' + gl.getProgramInfoLog(p);
+    console.error(log);
+    window.__shaderErrors.push(log);
+  }
+  p._loc = {};
+  return p;
+}
+function loc(p, n){ if (!(n in p._loc)) p._loc[n] = gl.getUniformLocation(p, n); return p._loc[n]; }
+
+const progScene = makeProgram(COMMON, SCENE, 'scene');
+const progDown  = makeProgram('', DOWN, 'down');
+const progUp    = makeProgram('', UP, 'up');
+const progDof   = makeProgram(COMMON, DOF, 'dof');
+const progComp  = makeProgram(COMMON, COMPOSITE, 'composite');
+
+if (window.__shaderErrors.length){
+  fail('셰이더 컴파일 오류:\n' + window.__shaderErrors.join('\n\n'));
+}
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+
+// float render target support
+let floatRT = true;
+function makeTarget(w, h, fmt, type){
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, fmt, w, h, 0, gl.RGBA, type, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return { tex, w, h, fbo: null };
+}
+function attachFbo(t, attachments){
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  attachments.forEach((a, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, a.tex, 0));
+  if (attachments.length > 1) gl.drawBuffers(attachments.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+  t.fbo = fbo;
+  return gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+}
+
+// probe float RT
+(function probe(){
+  const ext = gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float');
+  if (!ext){ floatRT = false; return; }
+  const t1 = makeTarget(4, 4, gl.RGBA16F, gl.HALF_FLOAT);
+  const t2 = makeTarget(4, 4, gl.RGBA16F, gl.HALF_FLOAT);
+  const ok = attachFbo({fbo:null}, [t1, t2]);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.deleteFramebuffer(gl.createFramebuffer());
+  if (!ok){
+    // cleanup & retry single attachment
+    const t3 = makeTarget(4, 4, gl.RGBA16F, gl.HALF_FLOAT);
+    const ok2 = attachFbo({fbo:null}, [t3]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!ok2) floatRT = false;
+  }
+})();
+
+let FMT = floatRT ? gl.RGBA16F : gl.RGBA8;
+let TYP = floatRT ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+let OUT_SCALE = floatRT ? 1.0 : 0.2;
+let INV_SCALE = 1.0/OUT_SCALE;
+
+/* ------------------------------------------------------------------ state */
+const state = {
+  fixedTime: null,
+  paused: false,
+  time: 0,
+  last: 0,
+  scale: 1.0,
+  scaleTarget: 1.0,
+  auto: true,
+  hudTimer: 0,
+  frames: 0,
+  avg: 16.7
+};
+window.__frameCount = 0;
+
+// URL params
+const qs = new URLSearchParams(location.search);
+if (qs.has('clean')) document.body.classList.add('clean');
+if (qs.has('t')) state.fixedTime = parseFloat(qs.get('t'));
+state.frostK = qs.has('frost') ? parseFloat(qs.get('frost')) : 1.0;
+state.snowK = qs.has('snow') ? parseFloat(qs.get('snow')) : 1.0;
+state.debug = qs.has('dbg') ? parseFloat(qs.get('dbg')) : 0.0;
+if (qs.has('q')){ state.scaleTarget = parseFloat(qs.get('q')); state.scale = state.scaleTarget; state.auto = false; }
+
+/* ------------------------------------------------------------------ camera */
+const FOVREF = 49.0;
+function getCam(aspect, t){
+  const ph = TAU*t/5;
+  let px, py, pz, yaw, pitch, fovY, focus;
+  if (aspect >= 1.2){             // 16:9 wide
+    px = 0.02; py = 0.06; pz = 0.50;
+    yaw = -1.0; pitch = -1.6; fovY = 34.0; focus = 3.80;
+  } else if (aspect >= 0.85){     // 1:1 ~ 4:5
+    px = 0.02; py = 0.08; pz = 0.92;
+    yaw = -1.0; pitch = -2.4; fovY = 44.0; focus = 4.22;
+  } else {                         // 9:16 vertical
+    px = 0.05; py = 0.00; pz = 0.85;
+    yaw = 1.4; pitch = -4.5; fovY = 54.0; focus = 4.15;
+  }
+  // handheld breathing (5 s loop)
+  px += 0.012*Math.sin(ph + 0.4) + 0.004*Math.sin(2*ph + 1.1);
+  py += 0.008*Math.sin(2*ph + 0.7) + 0.003*Math.sin(ph + 2.0);
+  pz += 0.014*Math.sin(2*ph + 2.2);
+  yaw += 0.30*Math.sin(ph + 0.9) + 0.07*Math.sin(3*ph + 0.2);
+  pitch += 0.16*Math.sin(2*ph + 0.3) + 0.05*Math.sin(ph + 1.7);
+
+  const yr = yaw*Math.PI/180, pr = pitch*Math.PI/180;
+  let f = [Math.sin(yr)*Math.cos(pr), Math.sin(pr), -Math.cos(yr)*Math.cos(pr)];
+  let r = [-f[2], 0.0, f[0]];
+  let rl = Math.hypot(r[0], r[1], r[2]); r = [r[0]/rl, r[1]/rl, r[2]/rl];
+  let u = [r[1]*f[2] - r[2]*f[1], r[2]*f[0] - r[0]*f[2], r[0]*f[1] - r[1]*f[0]];
+  const ty0 = Math.tan(fovY*Math.PI/360);
+  // tall phones (e.g. 20:9): keep the same horizontal coverage as 9:16
+  const ty = (aspect < 0.56) ? Math.max(ty0, (ty0*0.5625)/aspect) : ty0;
+  return {
+    pos: [px, py, pz], right: r, up: u, fwd: f,
+    tan: [ty*aspect, ty], fovY, focus,
+    aperture: 0.0038,
+    apertureRad: 0.0020,
+    exposure: 1.30,
+    bloom: 0.42
+  };
+}
+
+/* ------------------------------------------------------------------ targets */
+let targets = null;
+function createTargets(sw, sh){
+  if (targets) destroyTargets();
+  const sceneT = makeTarget(sw, sh, FMT, TYP);
+  const infoT  = makeTarget(sw, sh, FMT, TYP);
+  const dofT   = makeTarget(sw, sh, FMT, TYP);
+  attachFbo(sceneT, [sceneT, infoT]);
+  attachFbo(infoT, [infoT]);
+  attachFbo(dofT, [dofT]);
+  const mipSizes = [];
+  let w = sw, h = sh;
+  for (let i = 0; i < 5; i++){ w = Math.max(2, w >> 1); h = Math.max(2, h >> 1); mipSizes.push([w, h]); }
+  const mips = mipSizes.map(s => { const t = makeTarget(s[0], s[1], FMT, TYP); attachFbo(t, [t]); return t; });
+  const ups = [null];
+  for (let i = 1; i <= 4; i++){ const s = mipSizes[i-1]; const t = makeTarget(s[0], s[1], FMT, TYP); attachFbo(t, [t]); ups.push(t); }
+  targets = { sw, sh, sceneT, infoT, dofT, mips, ups };
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+function destroyTargets(){
+  if (!targets) return;
+  const all = [targets.sceneT, targets.infoT, targets.dofT, ...targets.mips, ...targets.ups.filter(Boolean)];
+  for (const t of all){ gl.deleteTexture(t.tex); if (t.fbo) gl.deleteFramebuffer(t.fbo); }
+  targets = null;
+}
+
+/* ------------------------------------------------------------------ render */
+let firstResize = true;
+function resize(){
+  const cssW = canvas.clientWidth || window.innerWidth;
+  const cssH = canvas.clientHeight || window.innerHeight;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cw = Math.max(2, Math.round(cssW*dpr));
+  const ch = Math.max(2, Math.round(cssH*dpr));
+  if (canvas.width !== cw || canvas.height !== ch){
+    canvas.width = cw; canvas.height = ch;
+  }
+  if (firstResize){
+    firstResize = false;
+    // touch devices start a bit lighter; the adaptive loop settles from here
+    if (navigator.maxTouchPoints > 0 && state.auto) state.scale = Math.min(state.scale, 0.72);
+  }
+  const sw = Math.max(2, Math.round(cw*state.scale));
+  const sh = Math.max(2, Math.round(ch*state.scale));
+  if (!targets || targets.sw !== sw || targets.sh !== sh) createTargets(sw, sh);
+}
+
+function setTex(prog, unit, name, tex){
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.uniform1i(loc(prog, name), unit);
+}
+
+function render(t){
+  resize();
+  const T = targets;
+  const aspect = canvas.width / canvas.height;
+  const cam = getCam(aspect, t);
+
+  // ---- scene pass
+  gl.bindFramebuffer(gl.FRAMEBUFFER, T.sceneT.fbo);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+  gl.viewport(0, 0, T.sw, T.sh);
+  gl.disable(gl.BLEND);
+  gl.useProgram(progScene);
+  gl.uniform2f(loc(progScene, 'uRes'), T.sw, T.sh);
+  gl.uniform1f(loc(progScene, 'uTime'), t);
+  gl.uniform3fv(loc(progScene, 'uCamPos'), cam.pos);
+  gl.uniform3fv(loc(progScene, 'uCamRight'), cam.right);
+  gl.uniform3fv(loc(progScene, 'uCamUp'), cam.up);
+  gl.uniform3fv(loc(progScene, 'uCamFwd'), cam.fwd);
+  gl.uniform2fv(loc(progScene, 'uTan'), cam.tan);
+  gl.uniform1f(loc(progScene, 'uOutScale'), OUT_SCALE);
+  gl.uniform1f(loc(progScene, 'uFrostK'), state.frostK);
+  gl.uniform1f(loc(progScene, 'uSnowK'), state.snowK);
+  gl.uniform1f(loc(progScene, 'uDebug'), state.debug);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // ---- depth of field (near field / foreground bokeh; the window glass stays the focal plane)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, T.dofT.fbo);
+  gl.viewport(0, 0, T.sw, T.sh);
+  gl.useProgram(progDof);
+  setTex(progDof, 0, 'uScene', T.sceneT.tex);
+  setTex(progDof, 1, 'uInfo', T.infoT.tex);
+  gl.uniform2f(loc(progDof, 'uRes'), T.sw, T.sh);
+  gl.uniform1f(loc(progDof, 'uFocus'), cam.focus);
+  gl.uniform1f(loc(progDof, 'uAperturePx'), cam.apertureRad*0.5*T.sh/cam.tan[1]);
+  gl.uniform1f(loc(progDof, 'uMaxR'), Math.min(16.0, 0.0065*T.sh));
+  gl.uniform1f(loc(progDof, 'uInvScale'), INV_SCALE);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // ---- bloom downsample chain
+  gl.useProgram(progDown);
+  let srcTex = T.dofT.tex, srcW = T.sw, srcH = T.sh;
+  for (let i = 0; i < 5; i++){
+    const dst = T.mips[i];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
+    gl.viewport(0, 0, dst.w, dst.h);
+    setTex(progDown, 0, 'uTex', srcTex);
+    gl.uniform2f(loc(progDown, 'uTexel'), 1/srcW, 1/srcH);
+    gl.uniform2f(loc(progDown, 'uOutRes'), dst.w, dst.h);
+    gl.uniform1f(loc(progDown, 'uPrefilter'), i === 0 ? 1.0 : 0.0);
+    gl.uniform1f(loc(progDown, 'uInvScale'), INV_SCALE);
+    gl.uniform1f(loc(progDown, 'uThresh'), 0.42);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    srcTex = dst.tex; srcW = dst.w; srcH = dst.h;
+  }
+  // ---- bloom upsample chain (additive with mips)
+  gl.useProgram(progUp);
+  for (let i = 4; i >= 1; i--){
+    const dst = T.ups[i];
+    const low = (i === 4) ? T.mips[4] : T.ups[i+1];
+    const high = T.mips[i-1];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
+    gl.viewport(0, 0, dst.w, dst.h);
+    setTex(progUp, 0, 'uLow', low.tex);
+    setTex(progUp, 1, 'uHigh', high.tex);
+    gl.uniform2f(loc(progUp, 'uLowTexel'), 1/low.w, 1/low.h);
+    gl.uniform2f(loc(progUp, 'uOutRes'), dst.w, dst.h);
+    gl.uniform1f(loc(progUp, 'uInvScale'), INV_SCALE);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // ---- composite to screen
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(progComp);
+  setTex(progComp, 0, 'uScene', T.dofT.tex);
+  setTex(progComp, 1, 'uInfo', T.infoT.tex);
+  setTex(progComp, 2, 'uBloom', T.ups[1].tex);
+  setTex(progComp, 3, 'uBloomWide', T.ups[3].tex);
+  gl.uniform2f(loc(progComp, 'uRes'), canvas.width, canvas.height);
+  gl.uniform1f(loc(progComp, 'uTime'), t);
+  gl.uniform3fv(loc(progComp, 'uCamPos'), cam.pos);
+  gl.uniform3fv(loc(progComp, 'uCamRight'), cam.right);
+  gl.uniform3fv(loc(progComp, 'uCamUp'), cam.up);
+  gl.uniform3fv(loc(progComp, 'uCamFwd'), cam.fwd);
+  gl.uniform2fv(loc(progComp, 'uTan'), cam.tan);
+  gl.uniform1f(loc(progComp, 'uFocus'), cam.focus);
+  gl.uniform1f(loc(progComp, 'uApertureK'), cam.aperture);
+  gl.uniform1f(loc(progComp, 'uExposure'), cam.exposure);
+  gl.uniform1f(loc(progComp, 'uBloomStrength'), cam.bloom);
+  gl.uniform1f(loc(progComp, 'uInvScale'), INV_SCALE);
+  gl.uniform1f(loc(progComp, 'uDebug'), state.debug);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  window.__frameCount++;
+}
+
+/* ------------------------------------------------------------------ hooks */
+window.__setShaderTime = function(t){
+  state.fixedTime = t;
+  render(t);
+  return true;
+};
+window.__resumeShader = function(){ state.fixedTime = null; };
+window.__shaderReady = true;
+window.__rendererInfo = (function(){
+  const d = gl.getExtension('WEBGL_debug_renderer_info');
+  return { renderer: d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : 'unknown', floatRT };
+})();
+
+/* ------------------------------------------------------------------ loop */
+function frame(now){
+  requestAnimationFrame(frame);
+  if (state.fixedTime != null) return;      // deterministic mode: only render on request
+  if (!state.last) state.last = now;
+  let dt = now - state.last; state.last = now;
+  if (dt > 100) dt = 100;
+  if (!state.paused) state.time = (state.time + dt/1000) % 5.0;
+  const t0 = performance.now();
+  render(state.time);
+  const dur = performance.now() - t0;
+  state.frames++;
+  state.avg += (dur - state.avg)*0.08;
+  // adaptive internal resolution (auto mode, not while paused/fixed)
+  if (state.auto && !state.paused && state.frames > 12 && (state.frames % 12 === 0)){
+    if (state.avg > 21) state.scale = Math.max(0.45, state.scale*0.88);
+    else if (state.avg < 12.5) state.scale = Math.min(state.scaleTarget, state.scale*1.07);
+  }
+}
+requestAnimationFrame(frame);
+if (state.fixedTime != null) render(state.fixedTime);
+
+/* ------------------------------------------------------------------ HUD */
+const hud = document.getElementById('hud');
+const icoPause = document.getElementById('icoPause');
+const icoPlay = document.getElementById('icoPlay');
+let hudTimer = 0;
+function showHud(){
+  hud.classList.add('show');
+  clearTimeout(hudTimer);
+  hudTimer = setTimeout(() => hud.classList.remove('show'), 2600);
+}
+['pointermove', 'pointerdown', 'touchstart', 'keydown'].forEach(ev =>
+  window.addEventListener(ev, showHud, {passive: true}));
+
+document.getElementById('bPlay').addEventListener('click', togglePlay);
+document.getElementById('bQual').addEventListener('click', cycleQuality);
+document.getElementById('bFull').addEventListener('click', toggleFull);
+function togglePlay(){
+  state.paused = !state.paused;
+  icoPause.style.display = state.paused ? 'none' : '';
+  icoPlay.style.display = state.paused ? '' : 'none';
+  showHud();
+}
+const QUAL = [
+  {name: 'auto', label: '자동'},
+  {name: 'high', label: '고화질'},
+  {name: 'low', label: '저화질'}
+];
+let qualIdx = 0;
+function cycleQuality(){
+  qualIdx = (qualIdx + 1) % 3;
+  const q = QUAL[qualIdx];
+  if (q.name === 'auto'){ state.auto = true; state.scaleTarget = 1.0; }
+  else if (q.name === 'high'){ state.auto = false; state.scaleTarget = 1.0; state.scale = 1.0; }
+  else { state.auto = false; state.scaleTarget = 0.6; state.scale = 0.6; }
+  if (state.fixedTime != null) render(state.fixedTime);
+  showHud();
+}
+function toggleFull(){
+  if (!document.fullscreenElement) (document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen || function(){}).call(document.documentElement);
+  else (document.exitFullscreen || document.webkitExitFullscreen || function(){}).call(document);
+  showHud();
+}
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space'){ e.preventDefault(); togglePlay(); }
+  else if (e.code === 'KeyQ') cycleQuality();
+  else if (e.code === 'KeyF') toggleFull();
+});
+window.addEventListener('resize', () => { if (state.fixedTime != null) render(state.fixedTime); });
+
+})();
+</script>
+</body>
+</html>
