@@ -1038,25 +1038,30 @@ vec3 shadeOutsideBlur(vec3 ro, vec3 rd, float rad){
 }
 
   // ---------------- snowfall (through the glass) ----------------
+// v6.1 continuous fall: the grid scrolls upward in material space (flakes fall down) by exactly
+// wrapY cells per 5 s loop, and the cell hash is taken modulo wrapY in y. So a flake is never
+// re-mapped inside its own cell: it falls continuously across cell boundaries and only re-enters
+// once it has left the pane (wrapY/cpm > pane height 1.83 m + 2x flake footprint). At t=5 the
+// scroll is one whole period -> identical to t=0 (seamless loop).
 // Soft, motion-stretched flake layer. coverFrac: only this fraction of cells holds a flake
 // (sparse & uneven instead of a uniform dot field); stretch elongates along the wind direction.
-vec3 snowLayer(vec2 gp, float cpm, float seed, float radLo, float radHi, float alphaMul, float soft, float coverFrac, float stretch, float tilt){
-  vec2 u = gp*cpm + vec2(seed*17.3, seed*9.1);
+vec3 snowLayer(vec2 gp, float cpm, float seed, float radLo, float radHi, float alphaMul, float soft, float coverFrac, float stretch, float tilt, float wrapY){
+  float ph = uTime/5.0;                                // 0..1 over the 5 s loop
+  vec2 u = gp*cpm + vec2(seed*17.3, seed*9.1 + ph*wrapY);
   vec2 ci = floor(u); vec2 cf = fract(u);
   float ct = cos(tilt), st = sin(tilt);
   float acc = 0.0;
   for (int j = -1; j <= 1; j++){
     for (int i = -1; i <= 1; i++){
       vec2 c = ci + vec2(float(i), float(j));
-      float hc = hash12(c*2.71 + seed*1.37);
+      vec2 cw = vec2(c.x, mod(c.y, wrapY));             // periodic cell id: one period = wrapY cells = 5 s
+      float hc = hash12(cw*2.71 + seed*1.37);
       if (hc > coverFrac) continue;
-      vec2 h = hash22(c + seed*3.13);
-      float hh = hash12(c*1.7 + seed);
-      float hb = hash12(c*4.9 + seed*2.3);
-      float cyc = 1.0 + floor(hb*2.0 + hh*0.6);        // 1..2 integer laps per 5 s (seamless loop)
-      float fy = fract(h.y - (uTime/5.0)*cyc);
-      float sway = 0.22*sin(TAU*(uTime/5.0)*(1.0 + floor(hh*3.0)) + h.x*TAU)*(0.4 + hb);
-      vec2 d = (vec2(float(i), float(j)) + vec2(h.x + sway, fy)) - cf;
+      vec2 h = hash22(cw + seed*3.13);
+      float hh = hash12(cw*1.7 + seed);
+      float hb = hash12(cw*4.9 + seed*2.3);
+      float sway = 0.22*sin(TAU*ph*(1.0 + floor(hh*3.0)) + h.x*TAU)*(0.4 + hb);   // integer cycles / loop
+      vec2 d = (vec2(float(i), float(j)) + vec2(h.x + sway, h.y)) - cf;
       // rotate into the fall direction and stretch along it -> wind-blown motion blur
       vec2 dr = vec2(d.x*ct + d.y*st, -d.x*st + d.y*ct);
       dr.y /= (1.0 + stretch*(0.4 + 0.8*hb));
@@ -1065,7 +1070,7 @@ vec3 snowLayer(vec2 gp, float cpm, float seed, float radLo, float radHi, float a
       // per-flake focus: some flakes crisp, some feathered (shutter / depth variety)
       float sg = min(soft*(0.50 + 0.85*hb), 0.94);
       float m = 1.0 - smoothstep(rad*sg, rad, dist);
-      float b = 0.20 + 0.80*pow(hash12(c*3.3 + seed*1.9), 1.6);
+      float b = 0.20 + 0.80*pow(hash12(cw*3.3 + seed*1.9), 1.6);
       acc = max(acc, m*b);
     }
   }
@@ -1078,15 +1083,17 @@ vec3 snowAccum(vec2 gp){
   float wk = 0.44*exp(-dot(dc, dc)*0.75);
   vec3 tc = mix(cool, warm, clamp(wk, 0.0, 0.68));
   vec3 s = vec3(0.0);
+  // wrapY (cells/5 s): pane is 1.83 m tall -> wrapY/cpm must exceed 1.83 m + flake footprint.
+  // fall speeds wrapY/(5*cpm): 0.67 / 0.55 / 0.48 / 0.45 / 0.42 / 0.41 m/s (near fast -> far slow)
   // near: larger flakes smeared diagonally by their fall (shutter 1/60 s), some in focus, some feathered
-  s += snowLayer(gp, 2.4, 1.3, 0.040, 0.095, 0.28, 0.46, 0.22, 2.60, -0.21)*tc*1.25;
-  s += snowLayer(gp, 4.0, 2.7, 0.024, 0.060, 0.42, 0.42, 0.26, 1.70, -0.18)*tc*1.40;
+  s += snowLayer(gp, 2.4, 1.3, 0.040, 0.095, 0.28, 0.46, 0.22, 2.60, -0.21, 8.0)*tc*1.25;
+  s += snowLayer(gp, 4.0, 2.7, 0.024, 0.060, 0.42, 0.42, 0.26, 1.70, -0.18, 11.0)*tc*1.40;
   // mid distance
-  s += snowLayer(gp, 8.0, 4.1, 0.014, 0.036, 0.58, 0.40, 0.26, 0.85, -0.15)*tc*1.45;
+  s += snowLayer(gp, 8.0, 4.1, 0.014, 0.036, 0.58, 0.40, 0.26, 0.85, -0.15, 19.0)*tc*1.45;
   // far: small, sparse, uneven in size & brightness
-  s += snowLayer(gp, 13.0, 5.9, 0.009, 0.024, 0.42, 0.55, 0.22, 0.40, -0.13)*tc*1.40;
-  s += snowLayer(gp, 23.0, 7.3, 0.008, 0.018, 0.28, 0.70, 0.15, 0.14, -0.10)*tc*1.30;
-  s += snowLayer(gp, 40.0, 8.8, 0.008, 0.018, 0.14, 0.80, 0.10, 0.00, 0.00)*tc*1.10;
+  s += snowLayer(gp, 13.0, 5.9, 0.009, 0.024, 0.42, 0.55, 0.22, 0.40, -0.13, 29.0)*tc*1.40;
+  s += snowLayer(gp, 23.0, 7.3, 0.008, 0.018, 0.28, 0.70, 0.15, 0.14, -0.10, 48.0)*tc*1.30;
+  s += snowLayer(gp, 40.0, 8.8, 0.008, 0.018, 0.14, 0.80, 0.10, 0.00, 0.00, 82.0)*tc*1.10;
   return s;
 }
 
