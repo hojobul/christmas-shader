@@ -348,43 +348,63 @@ vec3 skyColor(vec3 rd);
 // ---------------- lighting ----------------
 // treeShad > 0.5: the shading point is on the tree -> bulbs are self-shadowed by the canopy
 // chord and occluded by the ornaments.
-vec3 lightScene(vec3 p, vec3 n, vec3 v, float rough, float wrap, out vec3 spc, float treeShad){
+// candleK: per-material weight of the candle light (the glazed mug takes a tighter share).
+// ornPhys > 0.5: glossy ornament spheres -> strict 3D bulb optics: 1/d² irradiance, hard N·L
+// visibility (no wrap), and a mirror lobe sized by each bulb's angular radius lr/d.
+vec3 lightScene(vec3 p, vec3 n, vec3 v, float rough, float wrap, out vec3 spc, float treeShad, float candleK, float ornPhys){
   float shin = mix(700.0, 8.0, rough);
   vec3 dif = vec3(0.0); spc = vec3(0.0);
+  vec3 spcOrn = vec3(0.0);
   for (int i = 0; i < NB; i++){
     vec3 lp, lc; float lr;
     bulbEmit(i, uTime, lp, lc, lr);
     vec3 L = lp - p;
     float d2 = dot(L, L);
     L *= inversesqrt(d2 + 1e-4);
-    float att = (treeShad > 0.5) ? 1.0/(0.060 + d2*5.0 + d2*d2*60.0) : 1.0/(0.16 + d2*6.4);
     float ndl = dot(n, L);
-    float occl = 1.0;
-    if (treeShad > 0.5 && ndl > -0.25){
-      // canopy chord test: if the straight line from p to the bulb dips inside the fir, it's shadowed
-      vec3 qm = mix(p, lp, 0.62);
-      float tq = (qm.y - TREE_BASE.y)/TREE_H;
-      if (tq > 0.0 && tq < 1.0){
-        float uq, tiq;
-        float Rq = treeSurfR(tq, atan(qm.x - TREE_BASE.x, qm.z - TREE_BASE.z), uq, tiq);
-        float pen = Rq - length(qm.xz - TREE_BASE.xz);
-        occl = 1.0 - 0.72*smoothstep(0.018, 0.065, pen);
+    if (ornPhys > 0.5){
+      // ---- ornament: physical point-bulb reflection -------------------------------
+      // irradiance falls as 1/d² (no 0.16 m "softbox" offset); the sphere is lit only on the side
+      // that truly faces the bulb (hard terminator at N·L = 0, no wrap); a bulb of radius lr at
+      // distance d is mirrored as an image of angular radius lr/d, so the glint peak is
+      // flux-conserving and a nearer bulb gives a larger, brighter reflection on the globe.
+      float att = 0.0505/(d2 + 0.0001);
+      float vis = smoothstep(0.0, 0.035, ndl);
+      dif += lc * (att * max(ndl, 0.0));
+      vec3 H = normalize(L + v);
+      float sig2 = lr*lr/(d2 + 0.0001) + 0.0009;   // (bulb angular radius)² + glaze roughness (0.03 rad)²
+      float peak = 0.5*(sig2 - 0.0009)/sig2;
+      spcOrn += lc * (peak * pow(max(dot(n, H), 0.0), 1.0/sig2) * vis);
+    } else {
+      float att = (treeShad > 0.5) ? 1.0/(0.060 + d2*5.0 + d2*d2*60.0) : 1.0/(0.16 + d2*6.4);
+      float occl = 1.0;
+      if (treeShad > 0.5 && ndl > -0.25){
+        // canopy chord test: if the straight line from p to the bulb dips inside the fir, it's shadowed
+        vec3 qm = mix(p, lp, 0.62);
+        float tq = (qm.y - TREE_BASE.y)/TREE_H;
+        if (tq > 0.0 && tq < 1.0){
+          float uq, tiq;
+          float Rq = treeSurfR(tq, atan(qm.x - TREE_BASE.x, qm.z - TREE_BASE.z), uq, tiq);
+          float pen = Rq - length(qm.xz - TREE_BASE.xz);
+          occl = 1.0 - 0.72*smoothstep(0.018, 0.065, pen);
+        }
+        // ornaments block the bulb light too (soft round shadow)
+        vec3 dv = lp - p; float dl2 = max(dot(dv, dv), 1e-4);
+        for (int k = 0; k < 11; k++){
+          vec3 op; float orad; int ok;
+          ornamentInfo(k, op, orad, ok);
+          float tt = clamp(dot(op - p, dv)/dl2, 0.0, 1.0);
+          float dd = length(p + dv*tt - op);
+          occl *= 1.0 - 0.45*smoothstep(orad*1.02, orad*0.72, dd)*smoothstep(0.05, 0.22, tt);
+        }
       }
-      // ornaments block the bulb light too (soft round shadow)
-      vec3 dv = lp - p; float dl2 = max(dot(dv, dv), 1e-4);
-      for (int k = 0; k < 11; k++){
-        vec3 op; float orad; int ok;
-        ornamentInfo(k, op, orad, ok);
-        float tt = clamp(dot(op - p, dv)/dl2, 0.0, 1.0);
-        float dd = length(p + dv*tt - op);
-        occl *= 1.0 - 0.45*smoothstep(orad*1.02, orad*0.72, dd)*smoothstep(0.05, 0.22, tt);
-      }
+      dif += lc * (att * max(ndl + wrap, 0.0) * occl);
+      vec3 H = normalize(L + v);
+      spc += lc * (att * pow(max(dot(n, H), 0.0), shin) * max(ndl, 0.0) * occl);
     }
-    dif += lc * (att * max(ndl + wrap, 0.0) * occl);
-    vec3 H = normalize(L + v);
-    spc += lc * (att * pow(max(dot(n, H), 0.0), shin) * max(ndl, 0.0) * occl);
   }
-  dif *= 0.12; spc *= 0.12;
+  dif *= 0.12;
+  spc = (ornPhys > 0.5) ? spcOrn : spc*0.12;
   {
     vec3 lp = CANDLE_P + vec3(0.0, 0.088, 0.0);
     float ph = phase();
@@ -393,9 +413,9 @@ vec3 lightScene(vec3 p, vec3 n, vec3 v, float rough, float wrap, out vec3 spc, f
     vec3 L = lp - p; float d2 = dot(L, L); L *= inversesqrt(d2 + 1e-4);
     float att = 1.0/(0.015 + d2*16.0);
     float ndl = max(dot(n, L) + wrap*0.5, 0.0);
-    dif += lc * (att*ndl*0.46);
+    dif += lc * (att*ndl*0.46*candleK);
     vec3 H = normalize(L + v);
-    spc += lc * (att * pow(max(dot(n, H), 0.0), shin) * max(ndl, 0.0) * 0.46);
+    spc += lc * (att * pow(max(dot(n, H), 0.0), shin) * max(ndl, 0.0) * 0.46*candleK);
   }
   {
     // cool winter-sky fill through the glass (drives the blue side of the warm/cool contrast)
@@ -455,7 +475,7 @@ vec3 shadeWall(vec3 p, vec3 n, vec3 v){
     alb = wcol;
   }
   vec3 spc;
-  vec3 dif = lightScene(p, nW, v, 0.86, 0.0, spc, 0.0);
+  vec3 dif = lightScene(p, nW, v, 0.86, 0.0, spc, 0.0, 1.0, 0.0);
   vec3 col = alb*(dif + roomBounce(p, nW)) + spc*0.10;
   // satin sheen only in the grazing halo near the lit tree
   float sheen = pow(1.0 - max(dot(nW, v), 0.0), 3.0);
@@ -507,7 +527,7 @@ vec3 shadeWood(vec3 p, vec3 n, vec3 v){
   vec3 n2 = normalize(n + vec3(s1 - 0.5, s2 - 0.5, s3 - 0.5)*0.12 + ng*0.10);
   float rough = clamp(0.13 + 0.16*smoothstep(0.35, 0.78, varn) + 0.34*dust + 0.10*pore + 0.08*scratch, 0.05, 0.92);
   vec3 spc;
-  vec3 dif = lightScene(p, n2, v, rough, 0.0, spc, 0.0);
+  vec3 dif = lightScene(p, n2, v, rough, 0.0, spc, 0.0, 1.0, 0.0);
   vec3 col = alb*(dif + roomBounce(p, n2)*0.22) + spc*0.55;
   col += alb * (0.08 * pow(1.0 - max(dot(n, v), 0.0), 4.0));
   // contact AO on the sill where the mug and candle sit
@@ -531,7 +551,7 @@ vec3 shadeCurtain(vec3 p, vec3 n, vec3 v){
   float dye = fbm2(p.xy*vec2(4.0, 2.2) + 1.0);
   vec3 alb = vec3(0.145, 0.045, 0.034) * (0.78 + 0.40*dye) * (0.86 + 0.26*wv);
   vec3 spc;
-  vec3 dif = lightScene(p, nC, v, 0.78, 0.1, spc, 0.0);
+  vec3 dif = lightScene(p, nC, v, 0.78, 0.1, spc, 0.0, 1.0, 0.0);
   float sheen = pow(1.0 - max(dot(nC, v), 0.0), 2.2);
   vec3 col = alb*dif + spc*0.05 + vec3(0.95, 0.42, 0.20)*(sheen*0.055*(0.4 + 0.6*smoothstep(-2.2, -0.5, p.x)));
   return col;
@@ -558,9 +578,11 @@ vec3 shadeMug(vec3 p, vec3 n, vec3 v){
   float rimK = smoothstep(MUG_H - 0.014, MUG_H, q.y)*(1.0 - innerMask);
   alb = mix(alb, vec3(0.70, 0.60, 0.45), rimK*0.45);
   alb *= 1.0 - 0.12*innerMask;
-  float rough = 0.055 + 0.025*smoothstep(0.35, 0.9, g);
+  // glazed porcelain: tighter mirror lobe than before (0.032–0.048 rad instead of 0.055–0.080)
+  float rough = 0.032 + 0.016*smoothstep(0.35, 0.9, g);
   vec3 spc;
-  vec3 dif = lightScene(p, n2, v, rough, 0.0, spc, 0.0);
+  // the candle is a small flame 25–30 cm away: give the mug a restrained share of it (0.40×)
+  vec3 dif = lightScene(p, n2, v, rough, 0.0, spc, 0.0, 0.40, 0.0);
   // cavity AO: base contact on the sill, inner wall deepens toward the coffee
   float ao = mix(0.46, 1.0, smoothstep(0.0, 0.062, q.y));
   ao *= mix(1.0, mix(0.38, 1.0, smoothstep(0.04, 0.168, q.y)), innerMask);
@@ -574,7 +596,7 @@ vec3 shadeMug(vec3 p, vec3 n, vec3 v){
     aoH *= mix(0.52, 1.0, smoothstep(-0.55, 0.35, n.y));
     ao = mix(ao, aoH*0.86, handleMask);
   }
-  vec3 col = alb*(dif + roomBounce(p, n2)*0.14)*ao + spc*2.6*ao;
+  vec3 col = alb*(dif + roomBounce(p, n2)*0.095)*ao + spc*2.6*ao;
   // glossy dielectric reflection: clean rectangular window sky on the curve + cool Fresnel sheen
   vec3 rdv = reflect(-v, n2);
   float F0 = 0.045;
@@ -591,14 +613,15 @@ vec3 shadeMug(vec3 p, vec3 n, vec3 v){
   } else {
     env = vec3(0.040, 0.024, 0.012) + vec3(0.05, 0.03, 0.015)*max(rdv.y, 0.0);
   }
-  // sharp warm glint of the candle flame on the right flank (narrow mirror lobe)
+  // small, restrained amber mirror of the flame on the right flank: a narrow vertical glint
+  // (pow 700) with only a tight halo (pow 150) - the old 320/36 pair threw a broad white sheen.
   vec3 Lfl = CANDLE_P + vec3(0.0, 0.080, 0.0) - p;
   float dfl = length(Lfl); Lfl /= dfl;
   vec3 Hf = normalize(Lfl + v);
-  float glint = pow(max(dot(n2, Hf), 0.0), 320.0);
-  float glintWide = pow(max(dot(n2, Hf), 0.0), 36.0);
+  float glint = pow(max(dot(n2, Hf), 0.0), 700.0);
+  float glintWide = pow(max(dot(n2, Hf), 0.0), 150.0);
   col += env*fr*2.2*ao;
-  col += vec3(1.0, 0.62, 0.28)*(glint*4.2 + glintWide*0.12)*ao;
+  col += vec3(1.0, 0.48, 0.15)*(glint*1.5 + glintWide*0.07)*ao;
   col += alb*vec3(1.0, 0.55, 0.25)*(0.035*smoothstep(0.05, 0.0, q.y));   // warm wood bounce at the base
   return col;
 }
@@ -607,7 +630,7 @@ vec3 shadeCoffee(vec3 p, vec3 n, vec3 v){
   // crema oil slick on the surface
   vec3 nc = normalize(n + (vec3(fbm2(q.xz*60.0) - 0.5, 0.0, fbm2(q.xz*60.0 + 5.0) - 0.5))*0.22);
   vec3 spc;
-  vec3 dif = lightScene(p, nc, v, 0.03, 0.0, spc, 0.0);
+  vec3 dif = lightScene(p, nc, v, 0.03, 0.0, spc, 0.0, 1.0, 0.0);
   float crema = smoothstep(0.45, 0.75, fbm2(q.xz*45.0 + 1.0));
   return vec3(0.035, 0.017, 0.009)*dif + spc*5.0 + vec3(0.004, 0.002, 0.001) + vec3(0.040, 0.022, 0.010)*crema*0.06;
 }
@@ -617,7 +640,7 @@ vec3 shadeCandle(vec3 p, vec3 n, vec3 v){
   float ph = phase();
   float fl = 0.84 + 0.11*sin(ph*3.0) + 0.05*sin(ph*7.0 + 1.3);
   vec3 spc;
-  vec3 dif = lightScene(p, n, v, 0.10, 0.0, spc, 0.0);
+  vec3 dif = lightScene(p, n, v, 0.10, 0.0, spc, 0.0, 1.0, 0.0);
   // ---- molten wax pool on top: glossy, translucent near the flame, crisp wick stub
   if (n.y > 0.45 && r < 0.0305 && q.y > 0.052){
     vec3 alb = vec3(0.96, 0.86, 0.66);
@@ -702,7 +725,7 @@ vec3 shadeTree(vec3 p, vec3 n, vec3 v){
   float ao = aoTier*aoArm*aoRad*aoNeed;
 
   vec3 spc;
-  vec3 dif = lightScene(p, n2, v, 0.70, 0.10, spc, 1.0);
+  vec3 dif = lightScene(p, n2, v, 0.70, 0.10, spc, 1.0, 1.0, 0.0);
   vec3 col = alb*dif*2.1*ao + spc*0.72*ao;
   // warm amber scatter right around the bulbs: tight golden glow on the needle tips nearest each bulb
   float df2 = dif.r*dif.r;
@@ -732,7 +755,7 @@ vec3 shadeTree(vec3 p, vec3 n, vec3 v){
 vec3 shadeOrnament(vec3 p, vec3 n, vec3 rd, int kind){
   vec3 v = -rd;
   vec3 spc;
-  vec3 dif = lightScene(p, n, v, 0.08, 0.0, spc, 0.0);
+  vec3 dif = lightScene(p, n, v, 0.08, 0.0, spc, 0.0, 1.0, 1.0);
   // the nearest tree bulbs would otherwise blow the sphere out: compress their near-field
   dif = dif/(1.0 + 0.55*dif);
   spc = spc/(1.0 + 0.10*spc);
@@ -743,22 +766,25 @@ vec3 shadeOrnament(vec3 p, vec3 n, vec3 rd, int kind){
     if (abs(pp.x - WIN_CX) < WIN_HX && abs(pp.y - WIN_CY) < WIN_HY) env = skyColor(r)*1.6 + vec3(0.02, 0.03, 0.05);
     else env = vec3(0.035, 0.032, 0.034);
   } else {
-    env = vec3(0.06, 0.038, 0.02) + vec3(0.30, 0.14, 0.06)*max(r.y, 0.0);
+    // dark room around the tree: a faint neutral-warm ambience with only a gentle upward tilt.
+    // (the old steep top-heavy gradient made the whole upper half of a globe glow warmly no
+    // matter where the bulbs actually sat - it read as if the 2 bulbs above lit the whole side)
+    env = vec3(0.055, 0.040, 0.028) + vec3(0.115, 0.062, 0.032)*max(r.y, 0.0);
   }
   float fr = pow(1.0 - max(dot(n, v), 0.0), 5.0);
   vec3 col;
   if (kind == 0){
     vec3 f0 = vec3(1.0, 0.74, 0.30);
-    col = f0*env*(0.55 + 0.45*fr)*2.10 + spc*2.2 + f0*dif*0.07;
+    col = f0*env*(0.55 + 0.45*fr)*2.10 + spc*f0*2.2 + f0*dif*0.07;
   } else if (kind == 1){
     vec3 f0 = vec3(0.62, 0.028, 0.020);
     float F = 0.10 + 0.90*pow(1.0 - max(dot(n, v), 0.0), 4.0);
-    col = f0*(env*0.45 + dif*0.10) + vec3(1.0, 0.55, 0.35)*env*F*1.30 + spc*2.8 + vec3(0.55, 0.025, 0.012)*(0.18*(0.4 + 0.6*min(dif.g*25.0, 1.0)));
+    col = f0*(env*0.45 + dif*0.10) + vec3(1.0, 0.55, 0.35)*env*F*1.30 + spc*2.4 + vec3(0.55, 0.025, 0.012)*(0.18*(0.4 + 0.6*min(dif.g*25.0, 1.0)));
   } else if (kind == 2){
-    col = vec3(0.80, 0.81, 0.84)*(dif*0.10 + 0.026) + env*(0.10 + 0.70*fr)*2.1 + spc*3.2 + vec3(0.30, 0.45, 0.85)*(fr*0.26 + 0.05);
+    col = vec3(0.80, 0.81, 0.84)*(dif*0.10 + 0.026) + env*(0.10 + 0.70*fr)*2.1 + spc*2.5 + vec3(0.30, 0.45, 0.85)*(fr*0.26 + 0.05);
   } else {
     vec3 f0 = vec3(0.84, 0.40, 0.18);
-    col = f0*env*(0.5 + 0.5*fr)*1.8 + spc*2.1 + f0*dif*0.07;
+    col = f0*env*(0.5 + 0.5*fr)*1.8 + spc*f0*2.6 + f0*dif*0.07;
   }
   return col;
 }
