@@ -1770,16 +1770,20 @@ function attachFbo(t, attachments){
 (function probe(){
   const ext = gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float');
   if (!ext){ floatRT = false; return; }
+  function dispose(list){
+    for (const t of list){ gl.deleteTexture(t.tex); if (t.fbo) gl.deleteFramebuffer(t.fbo); }
+  }
   const t1 = makeTarget(4, 4, gl.RGBA16F, gl.HALF_FLOAT);
   const t2 = makeTarget(4, 4, gl.RGBA16F, gl.HALF_FLOAT);
-  const ok = attachFbo({fbo:null}, [t1, t2]);
+  const ok = attachFbo(t1, [t1, t2]);        // t1 keeps the probe FBO so it can be deleted below
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.deleteFramebuffer(gl.createFramebuffer());
+  dispose([t1, t2]);
   if (!ok){
-    // cleanup & retry single attachment
+    // retry single attachment
     const t3 = makeTarget(4, 4, gl.RGBA16F, gl.HALF_FLOAT);
-    const ok2 = attachFbo({fbo:null}, [t3]);
+    const ok2 = attachFbo(t3, [t3]);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    dispose([t3]);
     if (!ok2) floatRT = false;
   }
 })();
@@ -1807,11 +1811,26 @@ window.__frameCount = 0;
 // URL params
 const qs = new URLSearchParams(location.search);
 if (qs.has('clean')) document.body.classList.add('clean');
-if (qs.has('t')) state.fixedTime = parseFloat(qs.get('t'));
-state.frostK = qs.has('frost') ? parseFloat(qs.get('frost')) : 1.0;
-state.snowK = qs.has('snow') ? parseFloat(qs.get('snow')) : 1.0;
-state.debug = qs.has('dbg') ? parseFloat(qs.get('dbg')) : 0.0;
-if (qs.has('q')){ state.scaleTarget = parseFloat(qs.get('q')); state.scale = state.scaleTarget; state.auto = false; }
+// parse numbers strictly: a malformed value (?q=abc, ?t=abc, ?frost=, ...) must never reach the
+// pipeline as NaN (NaN scale -> 0-sized targets + GL_INVALID_FRAMEBUFFER_OPERATION every frame,
+// NaN fixedTime -> frozen rAF loop, NaN uniforms -> black scene). Invalid value = option ignored.
+function numParam(name, fallback){
+  if (!qs.has(name)) return fallback;
+  const raw = qs.get(name).trim();
+  if (!raw) return fallback;
+  const v = Number(raw);
+  return Number.isFinite(v) ? v : fallback;
+}
+const tParam = numParam('t', null);
+if (tParam !== null) state.fixedTime = tParam;
+state.frostK = numParam('frost', 1.0);
+state.snowK = numParam('snow', 1.0);
+state.debug = numParam('dbg', 0.0);
+const qParam = numParam('q', null);
+if (qParam !== null){
+  state.scaleTarget = Math.min(1.0, Math.max(0.3, qParam));
+  state.scale = state.scaleTarget; state.auto = false;
+}
 
 /* ------------------------------------------------------------------ camera */
 const FOVREF = 49.0;
@@ -1895,6 +1914,7 @@ function resize(){
     // touch devices start a bit lighter; the adaptive loop settles from here
     if (navigator.maxTouchPoints > 0 && state.auto) state.scale = Math.min(state.scale, 0.72);
   }
+  if (!Number.isFinite(state.scale) || state.scale <= 0) state.scale = 1.0;   // defensive: targets must never be NaN/0-sized
   const sw = Math.max(2, Math.round(cw*state.scale));
   const sh = Math.max(2, Math.round(ch*state.scale));
   if (!targets || targets.sw !== sw || targets.sh !== sh) createTargets(sw, sh);
@@ -2003,6 +2023,7 @@ function render(t){
 
 /* ------------------------------------------------------------------ hooks */
 window.__setShaderTime = function(t){
+  if (typeof t !== 'number' || !Number.isFinite(t)) return false;   // reject NaN/undefined before it freezes the loop
   state.fixedTime = t;
   render(t);
   return true;
@@ -2015,6 +2036,7 @@ window.__rendererInfo = (function(){
 })();
 
 /* ------------------------------------------------------------------ loop */
+let dirty = true;                           // first frame / resize / quality change while paused -> render once
 function frame(now){
   requestAnimationFrame(frame);
   if (state.fixedTime != null) return;      // deterministic mode: only render on request
@@ -2022,8 +2044,10 @@ function frame(now){
   let dt = now - state.last; state.last = now;
   if (dt > 100) dt = 100;
   if (!state.paused) state.time = (state.time + dt/1000) % 5.0;
+  if (state.paused && !dirty) return;       // paused and nothing changed: skip the GPU work
   const t0 = performance.now();
   render(state.time);
+  dirty = false;
   const dur = performance.now() - t0;
   state.frames++;
   state.avg += (dur - state.avg)*0.08;
@@ -2070,6 +2094,7 @@ function cycleQuality(){
   if (q.name === 'auto'){ state.auto = true; state.scaleTarget = 1.0; }
   else if (q.name === 'high'){ state.auto = false; state.scaleTarget = 1.0; state.scale = 1.0; }
   else { state.auto = false; state.scaleTarget = 0.6; state.scale = 0.6; }
+  dirty = true;
   if (state.fixedTime != null) render(state.fixedTime);
   showHud();
 }
@@ -2083,7 +2108,7 @@ window.addEventListener('keydown', e => {
   else if (e.code === 'KeyQ') cycleQuality();
   else if (e.code === 'KeyF') toggleFull();
 });
-window.addEventListener('resize', () => { if (state.fixedTime != null) render(state.fixedTime); });
+window.addEventListener('resize', () => { dirty = true; if (state.fixedTime != null) render(state.fixedTime); });
 
 })();
 </script>
